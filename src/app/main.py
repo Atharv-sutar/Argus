@@ -547,8 +547,10 @@ def run_multi_camera_app(
                     break
                 if getattr(pipeline, 'playback_controller', None):
                     pipeline.playback_controller.step()
-                pipeline.step()
-                time.sleep(0.01)
+                step_res = pipeline.step()
+                # Avoid adding artificial Windows timer slack (~10-15ms) when actively processing frames
+                if not step_res:
+                    time.sleep(0.002)
                 continue
 
             # ===== MONITORING STATE =====

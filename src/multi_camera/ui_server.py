@@ -443,6 +443,12 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                         last_frame_id = None
                         last_changed_time = time.time()
                         while not _SHUTDOWN_EVENT.is_set() and (self.runtime_pipeline is None or getattr(self.runtime_pipeline, "is_running", True)):
+                            if self.runtime_pipeline is not None:
+                                has_cam_fn = getattr(self.runtime_pipeline, "has_camera", None)
+                                if callable(has_cam_fn) and has_cam_fn(cam_id) is False:
+                                    logger.info(f"[LIVE MATRIX] Closing stream for removed camera '{cam_id}'")
+                                    break
+
                             frame_seq = None
                             frame_bytes = None
                             is_placeholder = False
@@ -453,7 +459,12 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                             
                             # Skip encoding and streaming if the frame hasn't changed and is not stale
                             if frame_seq is not None and last_frame_id == frame_seq and not is_stale:
-                                time.sleep(0.025)
+                                wait_fn = getattr(self.runtime_pipeline, "wait_for_camera_frame", None)
+                                frame_cond = getattr(self.runtime_pipeline, "_frame_cond", None) if self.runtime_pipeline is not None else None
+                                if callable(wait_fn) and isinstance(frame_cond, threading.Condition):
+                                    wait_fn(cam_id, last_frame_id, timeout=0.4)
+                                else:
+                                    time.sleep(0.025)
                                 continue
 
                             if self.runtime_pipeline is not None:
@@ -497,8 +508,12 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                                 self.wfile.write(header + frame_bytes + b"\r\n")
                                 self.wfile.flush()
                             
-                            # Throttle: 30-40 FPS max for active stream, 2 FPS for idle/placeholder
-                            time.sleep(0.5 if is_placeholder else 0.02)
+                            # Only throttle idle placeholders or sequence-less fallback frames;
+                            # sequenced pipeline frames wake directly on _frame_cond above.
+                            if is_placeholder:
+                                time.sleep(0.5)
+                            elif frame_seq is None:
+                                time.sleep(0.03)
 
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
                         pass
@@ -1491,7 +1506,10 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 with self.graph_lock:
                     new_graph.save(self.graph_file)
                 if self.runtime_pipeline is not None:
+                    self.runtime_pipeline.clear_target()
                     self.runtime_pipeline.update_graph(new_graph)
+                    if getattr(self.runtime_pipeline, "playback_controller", None) is not None:
+                        self.runtime_pipeline.playback_controller.play()
                     cams = sorted(list(new_graph.all_camera_ids()))
                     if cams:
                         self.runtime_pipeline.set_active_camera(cams[0])
@@ -1556,6 +1574,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     new_graph.save(self.graph_file)
 
                 if self.runtime_pipeline is not None:
+                    self.runtime_pipeline.clear_target()
                     self.runtime_pipeline.update_graph(new_graph)
                     if added_cams:
                         self.runtime_pipeline.set_active_camera(added_cams[0])
@@ -1599,6 +1618,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     new_graph = auto_load_video_directory(file_path)
                     with self.graph_lock:
                         new_graph.save(self.graph_file)
+                    self.runtime_pipeline.clear_target()
                     self.runtime_pipeline.update_graph(new_graph)
                     if getattr(self.runtime_pipeline, "playback_controller", None) is not None:
                         self.runtime_pipeline.playback_controller.play()
@@ -1654,6 +1674,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                                     ))
                         with self.graph_lock:
                             new_graph.save(self.graph_file)
+                        self.runtime_pipeline.clear_target()
                         self.runtime_pipeline.update_graph(new_graph)
                         all_cams = list(new_graph.all_camera_ids())
                         if all_cams:
@@ -1688,6 +1709,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
 
                     new_graph = CameraGraph.from_dict(graph_dict)
                     new_graph.save(self.graph_file)
+                    self.runtime_pipeline.clear_target()
                     self.runtime_pipeline.update_graph(new_graph)
                     if mode == "video" and getattr(self.runtime_pipeline, "playback_controller", None) is not None:
                         self.runtime_pipeline.playback_controller.play()

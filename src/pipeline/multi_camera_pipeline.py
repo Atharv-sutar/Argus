@@ -202,6 +202,7 @@ class MultiCameraPipeline:
         else:
             self.reid_interval: int = int(raw_interval)
         self._frame_lock: threading.Lock = threading.Lock()
+        self._frame_cond: threading.Condition = threading.Condition(self._frame_lock)
         self._latest_jpegs: Dict[str, bytes] = {}
         self._frame_seqs: Dict[str, int] = {}
         self._last_candidate_scores: Dict[int, float] = {}
@@ -661,6 +662,7 @@ class MultiCameraPipeline:
             return None
 
         frame_h, frame_w = frame_to_process.shape[:2]
+        tol = self._point_tolerance(frame_w)
 
         # 2. Convert normalized coordinates if provided or if (x, y) in [0.0, 1.0]
         if norm_x is not None and norm_y is not None:
@@ -673,7 +675,7 @@ class MultiCameraPipeline:
             real_x = float(x)
             real_y = float(y)
 
-        # 3. First attempt: match against existing active tracks with generous tolerance
+        # 3. First attempt: match against existing active tracks with frame-proportional tolerance
         selected_id = None
         if worker._last_track_result is not None and worker._last_track_result.tracks:
             selected_id = self.target_manager.start_new_investigation_by_point(
@@ -682,7 +684,7 @@ class MultiCameraPipeline:
                 track_result=worker._last_track_result,
                 frame=frame_to_process,
                 camera_id=camera_id,
-                proximity_tolerance=70.0,
+                proximity_tolerance=tol,
             )
 
         # 4. Fallback: if no active track matches, run detection directly on frame
@@ -714,7 +716,7 @@ class MultiCameraPipeline:
                         best_det = det
                         best_dist = 0.0
                         break
-                    elif (b.x1 - 70.0) <= real_x <= (b.x2 + 70.0) and (b.y1 - 70.0) <= real_y <= (b.y2 + 70.0):
+                    elif (b.x1 - tol) <= real_x <= (b.x2 + tol) and (b.y1 - tol) <= real_y <= (b.y2 + tol):
                         cx = (b.x1 + b.x2) / 2.0
                         cy = (b.y1 + b.y2) / 2.0
                         dist = ((real_x - cx) ** 2 + (real_y - cy) ** 2) ** 0.5
@@ -730,7 +732,7 @@ class MultiCameraPipeline:
                         track_result=track_res,
                         frame=frame_to_process,
                         camera_id=camera_id,
-                        proximity_tolerance=70.0,
+                        proximity_tolerance=tol,
                     )
                     if selected_id is None:
                         existing_tracks = list(getattr(track_res, "tracks", []) or [])
@@ -826,6 +828,7 @@ class MultiCameraPipeline:
             return None
 
         frame_h, frame_w = frame_to_process.shape[:2]
+        tol = self._point_tolerance(frame_w)
 
         if norm_x is not None and norm_y is not None:
             real_x = float(norm_x * frame_w)
@@ -845,7 +848,7 @@ class MultiCameraPipeline:
                 track_result=worker._last_track_result,
                 frame=frame_to_process,
                 camera_id=camera_id,
-                proximity_tolerance=70.0,
+                proximity_tolerance=tol,
             )
 
         if selected_id is None:
@@ -876,7 +879,7 @@ class MultiCameraPipeline:
                         best_det = det
                         best_dist = 0.0
                         break
-                    elif (b.x1 - 70.0) <= real_x <= (b.x2 + 70.0) and (b.y1 - 70.0) <= real_y <= (b.y2 + 70.0):
+                    elif (b.x1 - tol) <= real_x <= (b.x2 + tol) and (b.y1 - tol) <= real_y <= (b.y2 + tol):
                         cx = (b.x1 + b.x2) / 2.0
                         cy = (b.y1 + b.y2) / 2.0
                         dist = ((real_x - cx) ** 2 + (real_y - cy) ** 2) ** 0.5
@@ -892,7 +895,7 @@ class MultiCameraPipeline:
                         track_result=track_res,
                         frame=frame_to_process,
                         camera_id=camera_id,
-                        proximity_tolerance=70.0,
+                        proximity_tolerance=tol,
                     )
                     if selected_id is None:
                         existing_tracks = list(getattr(track_res, "tracks", []) or [])
@@ -1118,6 +1121,7 @@ class MultiCameraPipeline:
         """Clear the target and purge its appearance gallery."""
         if self._reset_state_enabled():
             self._reset_target_runtime_state()
+
         self.target_manager.clear()
         self._evidence_engine.clear()
         for node in self._nodes.values():
@@ -1134,23 +1138,58 @@ class MultiCameraPipeline:
         with self._worker_lock:
             for worker in self._workers.values():
                 worker.current_target = Target(state=TargetState.UNSELECTED)
+            worker_items = list(self._workers.items())
         self._transit_history.clear()
         if getattr(self, "_bystander_history", None) is not None:
             self._bystander_history.clear()
         if self.route_recorder:
             self.route_recorder.clear()
-            
+
         if getattr(self, "playback_controller", None):
-            self.playback_controller.is_playing = True
-            
-        with self._frame_lock:
+            max_dur = getattr(self.playback_controller, "max_duration_ms", 0.0) or 0.0
+            cur_ms = getattr(self.playback_controller, "current_time_ms", 0.0) or 0.0
+            # At EOF, forcing is_playing=True stalls in PlaybackController.step(); only resume mid-stream.
+            if max_dur <= 0.0 or cur_ms < (max_dur - 50.0):
+                self.playback_controller.is_playing = True
+
+        # Re-render cached frames without target overlay so paused/EOF UI clears immediately.
+        refreshed_frames: Dict[str, Tuple[Optional[np.ndarray], Optional[bytes]]] = {}
+        for cid, worker in worker_items:
+            raw_frame = getattr(worker, "_last_frame", None)
+            if raw_frame is None and getattr(worker, "camera", None) is not None:
+                raw_frame = getattr(worker.camera, "_latest_frame", None)
+            if raw_frame is None:
+                continue
+            clean_frame = raw_frame
+            if cid == self._active_camera_id and hasattr(worker, "annotate"):
+                try:
+                    clean_frame = worker.annotate(
+                        raw_frame,
+                        getattr(worker, "_last_track_result", None) or TrackResult(tracks=[]),
+                        None,
+                        candidate_similarities={},
+                    )
+                except Exception:
+                    clean_frame = raw_frame
+            jpeg_buf = self._encode_stream_jpeg(clean_frame, quality=60)
+            refreshed_frames[cid] = (clean_frame, jpeg_buf)
+
+        frame_cond, frame_seqs = self._ensure_frame_sync()
+        with frame_cond:
             self._latest_jpegs.clear()
+            for cid, node in self._nodes.items():
+                clean_frame, jpeg_buf = refreshed_frames.get(cid, (None, None))
+                node.last_frame = clean_frame
+                if jpeg_buf is not None:
+                    self._latest_jpegs[cid] = jpeg_buf
+                frame_seqs[cid] = frame_seqs.get(cid, 0) + 1
+            frame_cond.notify_all()
 
         if getattr(self, "forensic_recorder", None) and hasattr(self.forensic_recorder, "discard"):
             self.forensic_recorder.discard()
         trim_gpu_memory()
 
-        logger.info("[MULTI-CAM] Target cleared and gallery purged. Playback resumed if paused.")
+        logger.info("[MULTI-CAM] Target cleared and gallery purged.")
 
     @_serialized
     def undo_last_action(self) -> Optional[dict]:
@@ -1588,7 +1627,7 @@ class MultiCameraPipeline:
                     continue
                 if cid in self._nodes:
                     self._nodes[cid].fps = s_worker.fps
-                if self.target_manager.is_active() and not self.identity.is_empty and track_res.count > 0:
+                if self.target_manager.is_active() and target.state != TargetState.LOST_PERMANENTLY and not self.identity.is_empty and track_res.count > 0:
                     is_camera_spatially_valid = True
                     if target.state in (TargetState.LOST, TargetState.UNCERTAIN) and self._active_camera_id:
                         min_trans_s = self.graph.shortest_path_min_time(self._active_camera_id, cid)
@@ -1677,23 +1716,7 @@ class MultiCameraPipeline:
             elif role == "standby":
                 pass # Standby doesn't need annotation
             
-            jpeg_buf = None
-            should_encode = True
-            if should_encode:
-                try:
-                    # Resize for UI streaming to save CPU and network bandwidth (matrix view is small anyway)
-                    h, w = ann_frame.shape[:2]
-                    if w > 800:
-                        scale = 800.0 / w
-                        stream_frame = cv2.resize(ann_frame, (int(w * scale), int(h * scale)))
-                    else:
-                        stream_frame = ann_frame
-
-                    ret, buf = cv2.imencode(".jpg", stream_frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
-                    if ret:
-                        jpeg_buf = buf.tobytes()
-                except Exception:
-                    pass
+            jpeg_buf = self._encode_stream_jpeg(ann_frame, quality=60)
             return cid, ann_frame, track_res, target if role == "active" else None, jpeg_buf
 
         phase2_futures = []
@@ -1711,6 +1734,8 @@ class MultiCameraPipeline:
                     phase2_futures.append(self._executor.submit(_task_annotate_and_encode, cid, role, worker, frame, track_res, target_arg, scores_arg))
 
         # 8. Finalize Results
+        updated_jpegs = False
+        frame_cond, frame_seqs = self._ensure_frame_sync()
         for future in concurrent.futures.as_completed(phase2_futures):
             try:
                 cid, ann_frame, track_res, tgt, jpeg_buf = future.result()
@@ -1718,11 +1743,15 @@ class MultiCameraPipeline:
                     self._nodes[cid].last_frame = ann_frame
                 results[cid] = (ann_frame, track_res, tgt)
                 if jpeg_buf:
-                    with self._frame_lock:
+                    with frame_cond:
                         self._latest_jpegs[cid] = jpeg_buf
-                        self._frame_seqs[cid] = self._frame_seqs.get(cid, 0) + 1
+                        frame_seqs[cid] = frame_seqs.get(cid, 0) + 1
+                    updated_jpegs = True
             except Exception as e:
                 logger.error(f"[MULTI-CAM] Annotation/Encoding error: {e}")
+        if updated_jpegs:
+            with frame_cond:
+                frame_cond.notify_all()
 
         # 9. Feed forensic clip recorder with the active camera's annotated frame
         # Fix A2: Only record when target is actually visible to avoid useless LOST frames
@@ -1823,7 +1852,7 @@ class MultiCameraPipeline:
           when current_sim is low AND a highly confident alternative candidate is available, preventing oscillation.
         """
         target = self.target_manager.target
-        if not self.target_manager.is_active():
+        if not self.target_manager.is_active() or target.state == TargetState.LOST_PERMANENTLY:
             self._last_candidate_scores.clear()
             self._switch_consensus.clear()
             self._current_track_misses = 0
@@ -2604,9 +2633,58 @@ class MultiCameraPipeline:
             return True
         return False
 
+    @staticmethod
+    def _point_tolerance(frame_w: int) -> float:
+        """Compute a frame-width proportional proximity tolerance for target clicks."""
+        return max(8.0, min(20.0, float(frame_w) * 0.03))
+
+    @staticmethod
+    def _encode_stream_jpeg(frame: Optional[np.ndarray], quality: int = 60) -> Optional[bytes]:
+        """Encode a BGR frame for UI MJPEG streaming, downscaling wide frames to 800px max width."""
+        if frame is None or not hasattr(frame, "shape"):
+            return None
+        try:
+            h, w = frame.shape[:2]
+            if w > 800:
+                scale = 800.0 / w
+                stream_frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+            else:
+                stream_frame = frame
+            ret, buf = cv2.imencode(".jpg", stream_frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+            if ret:
+                return buf.tobytes()
+        except Exception:
+            pass
+        return None
+
+    def _ensure_frame_sync(self) -> Tuple[threading.Condition, Dict[str, int]]:
+        """Lazily initialize frame condition/sequence map for minimal test harnesses built via __new__."""
+        if not hasattr(self, "_frame_lock") or self._frame_lock is None:
+            self._frame_lock = threading.Lock()
+        if not hasattr(self, "_frame_cond") or self._frame_cond is None:
+            self._frame_cond = threading.Condition(self._frame_lock)
+        if not hasattr(self, "_frame_seqs") or self._frame_seqs is None:
+            self._frame_seqs = {}
+        return self._frame_cond, self._frame_seqs
+
+    def has_camera(self, camera_id: str) -> bool:
+        """Return True if the camera currently belongs to the active runtime topology."""
+        return (camera_id in self._nodes) or (self.graph.get_node(camera_id) is not None)
+
     def get_camera_frame_seq(self, camera_id: str) -> Optional[int]:
+        _, frame_seqs = self._ensure_frame_sync()
         with self._frame_lock:
-            return self._frame_seqs.get(camera_id)
+            return frame_seqs.get(camera_id)
+
+    def wait_for_camera_frame(self, camera_id: str, last_seq: Optional[int], timeout: float = 0.5) -> Optional[int]:
+        """Wait for a new encoded frame sequence for `camera_id`, or wake immediately on graph/target changes."""
+        frame_cond, frame_seqs = self._ensure_frame_sync()
+        with frame_cond:
+            cur_seq = frame_seqs.get(camera_id)
+            if cur_seq is not None and cur_seq != last_seq:
+                return cur_seq
+            frame_cond.wait(timeout=timeout)
+            return frame_seqs.get(camera_id)
 
     def get_camera_frame_jpeg(self, camera_id: str, quality: int = 75) -> Optional[bytes]:
         """Returns the latest frame-locked JPEG bytes for a camera feed under thread-safe lock."""
@@ -2717,6 +2795,11 @@ class MultiCameraPipeline:
                 self.topology_version = getattr(self, "topology_version", 0) + 1
 
                 all_new_ids = set(new_graph.all_camera_ids())
+                old_video_sources = {
+                    cid: node.config.source
+                    for cid, node in self._nodes.items()
+                    if node.config.source_type == SourceType.VIDEO_FILE
+                }
                 
                 # Build temporary dicts for atomic swap
                 new_workers = dict(self._workers)
@@ -2782,10 +2865,27 @@ class MultiCameraPipeline:
                             logger.debug(f"Error releasing playback controller on live switch: {e}")
                         self.playback_controller = None
                 elif getattr(self, "playback_controller", None) is not None:
+                    new_video_sources = {
+                        cid: cfg.source
+                        for cid in all_new_ids
+                        for cfg in (new_graph.get_node(cid),)
+                        if cfg is not None and cfg.enabled and cfg.source_type == SourceType.VIDEO_FILE
+                    }
                     self.playback_controller.max_duration_ms = max(
                         (cam.duration_ms for cam in self.playback_controller.cameras.values()),
                         default=0.0,
                     )
+                    if (
+                        old_video_sources != new_video_sources
+                        or (
+                            self.playback_controller.max_duration_ms > 0.0
+                            and self.playback_controller.current_time_ms >= self.playback_controller.max_duration_ms
+                        )
+                    ):
+                        if self.playback_controller.cameras:
+                            self.playback_controller.seek(0.0)
+                        else:
+                            self.playback_controller.current_time_ms = 0.0
 
                 # 3. Update active camera if previous active camera was deleted or disabled
                 enabled_ids = [cid for cid in all_new_ids if new_nodes.get(cid) and new_nodes[cid].config.enabled]
@@ -2800,6 +2900,12 @@ class MultiCameraPipeline:
                 self._workers = new_workers
                 self._nodes = new_nodes
                 self._annotators = new_annotators
+                frame_cond, frame_seqs = self._ensure_frame_sync()
+                with frame_cond:
+                    for old_id in list(frame_seqs.keys()):
+                        if old_id not in all_new_ids:
+                            frame_seqs.pop(old_id, None)
+                    frame_cond.notify_all()
         finally:
             self._is_paused = False
 
@@ -2809,7 +2915,8 @@ class MultiCameraPipeline:
         if getattr(self, "recording_manager", None):
             for cid in list(self._workers.keys()):
                 self.recording_manager.stop_camera_recording(cid)
-        with self._frame_lock:
+        frame_cond, _ = self._ensure_frame_sync()
+        with frame_cond:
             for cid, worker in list(self._workers.items()):
                 try:
                     worker.stop()
@@ -2819,6 +2926,7 @@ class MultiCameraPipeline:
             self._latest_jpegs.clear()
             for node in self._nodes.values():
                 node.last_frame = None
+            frame_cond.notify_all()
 
         with self._worker_lock:
             self._initializing_workers.clear()
@@ -2973,6 +3081,9 @@ class MultiCameraPipeline:
                 except Exception:
                     pass
 
+        frame_cond, _ = self._ensure_frame_sync()
+        with frame_cond:
+            frame_cond.notify_all()
         trim_gpu_memory()
         logger.info("[MULTI-CAM] Pipeline stopped.")
 

@@ -13,6 +13,10 @@ class SurveillanceApp {
     this.searchProgress = null;
     this.statusPollTimer = null;
     this.galleryPollTimer = null;
+    this._isClearingTarget = false;
+    this._suppressTelemetryUntil = 0;
+    this._isSwitchingSource = false;
+    this._snapshotPollTimer = null;
 
     // Topology Graph Canvas & Managers
     this.inspector = new Inspector(this);
@@ -23,6 +27,9 @@ class SurveillanceApp {
     this.initEvents();
     this.loadLiveMatrix();
     this.startPolling();
+
+    window.addEventListener('beforeunload', () => this.closeMatrixStreams());
+    window.addEventListener('pagehide', () => this.closeMatrixStreams());
   }
 
   initElements() {
@@ -357,12 +364,17 @@ class SurveillanceApp {
         e.preventDefault();
         e.stopPropagation();
       }
+      if (this._isClearingTarget) return;
+      this._isClearingTarget = true;
+      // Suppress stale in-flight telemetry frames until backend clear finishes
+      this._suppressTelemetryUntil = Date.now() + 3000;
       try {
         this.targetState = 'UNSELECTED';
         if (this.currentStatus) {
           this.currentStatus.transit_history = [];
           this.currentStatus.target_track_id = null;
           this.currentStatus.target_state = 'UNSELECTED';
+          this.currentStatus.pending_handoff = null;
           this.currentStatus.candidate_scores = {};
           if (this.currentStatus.search_progress) {
             this.currentStatus.search_progress.state = 'idle';
@@ -370,6 +382,8 @@ class SurveillanceApp {
             this.currentStatus.search_progress.search_radius = 0;
           }
         }
+        const handoffOverlay = document.getElementById('handoff-overlay');
+        if (handoffOverlay) handoffOverlay.style.display = 'none';
         if (this.hdrTargetState) {
           this.hdrTargetState.textContent = 'UNSELECTED';
           this.hdrTargetState.className = 'chip-val chip-badge state-unselected';
@@ -409,50 +423,55 @@ class SurveillanceApp {
           this.graphCanvas.render();
         }
 
-        // Suppress stale in-flight telemetry frames
-        this._suppressTelemetryUntil = Date.now() + 1200;
-
         await API.clearTarget();
         this.showToast('Focus target cleared and gallery purged', 'info');
-        await this.refreshStatus();
-        await this.refreshGallery();
       } catch (err) {
         this.showToast(`Failed to clear target: ${err.message}`, 'error');
+      } finally {
+        this._isClearingTarget = false;
+        this._suppressTelemetryUntil = 0;
       }
+      await this.refreshStatus();
+      await this.refreshGallery();
     };
     this.clearTargetFn = clearTargetFn;
     window.clearTargetFn = clearTargetFn;
 
     const handleSwitchSource = async (mode) => {
+      if (this._isSwitchingSource) {
+        this.showToast('Source switch already in progress...', 'info');
+        return;
+      }
+      const btnLive = document.getElementById('btn-source-live');
+      const btnVideo = document.getElementById('btn-source-video');
+      this._isSwitchingSource = true;
+      if (btnLive) btnLive.disabled = true;
+      if (btnVideo) btnVideo.disabled = true;
       try {
         const camId = this.activeCameraId || "cam_0";
         let sourceVal = null;
         if (mode === 'video') {
-            sourceVal = prompt("Enter absolute path to a video file, OR a directory containing cam_X.mp4 files for multi-camera playback:", "");
-            if (!sourceVal) {
-                this.showToast('Source switch cancelled.', 'info');
-                return;
-            }
+          sourceVal = prompt("Enter absolute path to a video file, OR a directory containing cam_X.mp4 files for multi-camera playback:", "");
+          if (!sourceVal) {
+            this.showToast('Source switch cancelled.', 'info');
+            return;
+          }
         }
         this.showToast(`Switching source to ${mode}...`, 'info');
         const res = await API.switchSource(camId, mode, sourceVal);
         if (res.success) {
           this.showToast(`Source successfully switched to ${mode}. Restarting feeds...`, 'success');
-          setTimeout(() => {
-            document.querySelectorAll('.camera-feed-img').forEach(img => {
-              img.onerror = null;
-              img.src = '';
-            });
-            this.loadLiveMatrix().then(() => {
-              document.querySelectorAll('.camera-feed-img').forEach(img => {
-                const id = img.id.replace('img-', '');
-                if(id) img.src = `${API.getCameraStreamUrl(id)}?t=${Date.now()}`;
-              });
-            });
-          }, 300);
+          this.closeMatrixStreams();
+          await this.loadLiveMatrix();
+          await this.refreshStatus();
+          await this.refreshGallery();
         }
       } catch (err) {
         this.showToast(`Failed to switch source: ${err.message}`, 'error');
+      } finally {
+        this._isSwitchingSource = false;
+        if (btnLive) btnLive.disabled = false;
+        if (btnVideo) btnVideo.disabled = false;
       }
     };
 
@@ -511,6 +530,7 @@ class SurveillanceApp {
     const btnPlayPause = document.getElementById('btn-play-pause');
     if (btnPlayPause) {
       btnPlayPause.addEventListener('click', async () => {
+        btnPlayPause.blur();
         try {
           const res = await API.playbackToggle();
           if (res && res.success) {
@@ -527,6 +547,7 @@ class SurveillanceApp {
     let speedIdx = 0;
     if (btnSpeedUp) {
       btnSpeedUp.addEventListener('click', async () => {
+        btnSpeedUp.blur();
         speedIdx = (speedIdx + 1) % speeds.length;
         const nextSpeed = speeds[speedIdx];
         try {
@@ -547,6 +568,7 @@ class SurveillanceApp {
       
       const doSeek = async (val) => {
         const ratio = Math.max(0.0, Math.min(1.0, parseFloat(val) / 100.0));
+        scrubber.blur();
         try {
           await API.playbackSeek(null, ratio);
         } catch (e) {
@@ -570,6 +592,7 @@ class SurveillanceApp {
     const btnRestart = document.getElementById('btn-playback-restart');
     if (btnRestart) {
       btnRestart.addEventListener('click', async () => {
+        btnRestart.blur();
         try {
           await API.playbackSeek(0.0, 0.0);
           if (scrubber) scrubber.value = 0;
@@ -583,6 +606,7 @@ class SurveillanceApp {
     const btnBack10 = document.getElementById('btn-playback-back10');
     if (btnBack10) {
       btnBack10.addEventListener('click', async () => {
+        btnBack10.blur();
         try {
           const st = await API.getStatus();
           const curr = (st && st.playback) ? (st.playback.current_time_ms || 0.0) : 0.0;
@@ -598,6 +622,7 @@ class SurveillanceApp {
     const btnFwd10 = document.getElementById('btn-playback-fwd10');
     if (btnFwd10) {
       btnFwd10.addEventListener('click', async () => {
+        btnFwd10.blur();
         try {
           const st = await API.getStatus();
           const curr = (st && st.playback) ? (st.playback.current_time_ms || 0.0) : 0.0;
@@ -614,6 +639,7 @@ class SurveillanceApp {
     const btnFinishPlayback = document.getElementById('btn-finish-playback');
     if (btnFinishPlayback) {
       btnFinishPlayback.addEventListener('click', async () => {
+        btnFinishPlayback.blur();
         try {
           await API.playbackPause();
           if (btnPlayPause) btnPlayPause.textContent = 'Play';
@@ -673,24 +699,13 @@ class SurveillanceApp {
       }
       this.showToast('Shutting down and restarting all camera feeds...', 'info');
 
-      // 1. Drop active MJPEG connections so sockets close on client side
-      document.querySelectorAll('.camera-feed-img').forEach((img) => {
-        img.onerror = null;
-        img.src = '';
-      });
+      // 1. Drop active MJPEG connections cleanly before restart
+      this.closeMatrixStreams();
 
       try {
         await API.restartCameras();
         await new Promise((r) => setTimeout(r, 300));
         await this.loadLiveMatrix();
-
-        // 2. Force re-attach streams with new cache-busting timestamp
-        document.querySelectorAll('.camera-feed-img').forEach((img) => {
-          const camId = img.id.replace('img-', '');
-          if (camId) {
-            img.src = `${API.getCameraStreamUrl(camId)}?t=${Date.now()}`;
-          }
-        });
 
         this.showToast('All camera streams restarted successfully', 'success');
       } catch (err) {
@@ -1228,8 +1243,11 @@ class SurveillanceApp {
 
     // Global Keyboard Shortcuts (Unified Surveillance System UX)
     window.addEventListener('keydown', (e) => {
-      // Disregard keyboard shortcuts if the operator is typing in an input field
-      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable) return;
+      // Disregard keyboard shortcuts only while typing in text inputs/editors (allow shortcuts after range scrubber/buttons)
+      const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
+      const inputType = (tag === 'INPUT' && e.target.type) ? String(e.target.type).toLowerCase() : '';
+      const isNonTextInput = (tag === 'INPUT' && ['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file'].includes(inputType));
+      if (((['INPUT', 'SELECT', 'TEXTAREA'].includes(tag) && !isNonTextInput)) || (e.target && e.target.isContentEditable)) return;
 
       const key = e.key.toLowerCase();
 
@@ -1494,6 +1512,8 @@ class SurveillanceApp {
       this.viewTopology.style.display = 'none';
       this.loadLiveMatrix();
     } else {
+      // Close hidden MJPEG sockets immediately while inspecting Topology View
+      this.closeMatrixStreams();
       this.viewMatrix.style.display = 'none';
       this.viewTopology.style.display = 'flex';
       if (!this.graphCanvas) {
@@ -1583,7 +1603,50 @@ class SurveillanceApp {
     }
   }
 
+  closeMatrixStreams() {
+    if (this._snapshotPollTimer) {
+      clearInterval(this._snapshotPollTimer);
+      this._snapshotPollTimer = null;
+    }
+    document.querySelectorAll('.camera-feed-img').forEach((img) => {
+      img.onerror = null;
+      img.onload = null;
+      if (img.dataset.reconnectTimer) {
+        clearTimeout(Number(img.dataset.reconnectTimer));
+        delete img.dataset.reconnectTimer;
+      }
+      try { img.src = ''; } catch (_) {}
+      try { img.removeAttribute('src'); } catch (_) {}
+    });
+  }
+
+  _selectMjpegCameraIds(maxStreams = 3) {
+    const selected = new Set();
+    if (!this.cameras || this.cameras.length === 0) return selected;
+
+    const activeId = this._pendingActiveCameraSwitch || this.activeCameraId;
+    const enabledCams = this.cameras.filter(
+      (c) => c.enabled !== false && (c.status || '').toUpperCase() !== 'OFFLINE' && (c.status || '').toUpperCase() !== 'ERROR'
+    );
+    const pool = enabledCams.length > 0 ? enabledCams : this.cameras;
+
+    if (activeId && pool.some((c) => c.camera_id === activeId)) {
+      selected.add(activeId);
+    }
+    for (const cam of pool) {
+      if (selected.size >= maxStreams) break;
+      if (cam.is_searching) selected.add(cam.camera_id);
+    }
+    for (const cam of pool) {
+      if (selected.size >= maxStreams) break;
+      selected.add(cam.camera_id);
+    }
+    return selected;
+  }
+
   renderMatrixGrid() {
+    this.closeMatrixStreams();
+
     if (this.cameras.length === 0) {
       this.matrixGrid.innerHTML = `
         <div class="matrix-loading">
@@ -1594,6 +1657,9 @@ class SurveillanceApp {
     }
 
     this.matrixGrid.innerHTML = '';
+    // Keep persistent MJPEG sockets bounded (<=3) so SSE + REST control requests never starve Chrome's 6-slot pool.
+    const mjpegIds = this._selectMjpegCameraIds(3);
+    const snapshotCamIds = [];
 
     this.cameras.forEach((cam) => {
       const isAct = (cam.camera_id === this.activeCameraId);
@@ -1624,7 +1690,10 @@ class SurveillanceApp {
         badgeText = '🟡 CONNECTING';
       }
 
-      const useMjpegStream = (this.cameras.length <= 4) || isAct || isSearch;
+      const useMjpegStream = mjpegIds.has(cam.camera_id);
+      if (!useMjpegStream) {
+        snapshotCamIds.push(cam.camera_id);
+      }
       const feedUrl = useMjpegStream
         ? `${API.getCameraStreamUrl(cam.camera_id)}?t=${Date.now()}`
         : `${API.getCameraFrameUrl(cam.camera_id)}?t=${Date.now()}`;
@@ -1701,27 +1770,36 @@ class SurveillanceApp {
       });
 
       // Auto-reconnect stream if disconnected
-      let reconnectTimer = null;
       img.onerror = () => {
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(() => {
-          if (tile.isConnected) {
-            const isCurrentlyActive = (cam.camera_id === this.activeCameraId);
-            const isCurrentlySearching = cam.is_searching;
-            const retryMjpeg = (this.cameras.length <= 4) || isCurrentlyActive || isCurrentlySearching;
+        if (img.dataset.reconnectTimer) {
+          clearTimeout(Number(img.dataset.reconnectTimer));
+          delete img.dataset.reconnectTimer;
+        }
+        const timerId = setTimeout(() => {
+          delete img.dataset.reconnectTimer;
+          if (tile.isConnected && img.getAttribute('src')) {
+            const retryMjpeg = this._selectMjpegCameraIds(3).has(cam.camera_id);
             img.src = retryMjpeg
               ? `${API.baseUrl}/api/camera/${encodeURIComponent(cam.camera_id)}/stream?t=${Date.now()}`
               : `${API.baseUrl}/api/camera/${encodeURIComponent(cam.camera_id)}/frame.jpg?t=${Date.now()}`;
           }
         }, 2000);
+        img.dataset.reconnectTimer = String(timerId);
       };
 
       // Click on tile video stage:
-      // Clicking on any camera feed:
-      // 1. Immediately switches focus/active camera to that feed.
-      // 2. Selects or corrects target at pixel and normalized coordinates (normX, normY)
+      // Standby left-click focuses the feed; Active tile click or Shift+Click selects/corrects target.
       stage.addEventListener('click', async (e) => {
         if (e.target.classList.contains('tile-overlay-btn') || e.target.closest('.tile-overlay-btn')) return;
+        if (document.activeElement && typeof document.activeElement.blur === 'function') {
+          document.activeElement.blur();
+        }
+
+        const isCurrentlyActive = (cam.camera_id === (this._pendingActiveCameraSwitch || this.activeCameraId));
+        if (!isCurrentlyActive && !e.shiftKey) {
+          await switchToThisCam(e);
+          return;
+        }
 
         const rect = img.getBoundingClientRect();
         const clickX = e.clientX - rect.left;
@@ -1827,10 +1905,28 @@ class SurveillanceApp {
 
       this.matrixGrid.appendChild(tile);
     });
+
+    if (snapshotCamIds.length > 0 && this.mode === 'matrix') {
+      this._snapshotPollTimer = setInterval(() => {
+        if (this.mode !== 'matrix' || this._isSwitchingSource) return;
+        const activeMjpeg = this._selectMjpegCameraIds(3);
+        this.cameras.forEach((cam) => {
+          if (activeMjpeg.has(cam.camera_id)) return;
+          const imgEl = document.getElementById(`img-${cam.camera_id}`);
+          if (imgEl && !imgEl.src.includes('/stream')) {
+            imgEl.src = `${API.getCameraFrameUrl(cam.camera_id)}?t=${Date.now()}`;
+          }
+        });
+      }, 1000);
+    }
   }
 
   updateActiveTileVisuals() {
-    document.querySelectorAll('.camera-tile').forEach((t) => {
+    const mjpegIds = this._selectMjpegCameraIds(3);
+    const tiles = Array.from(document.querySelectorAll('.camera-tile'));
+
+    // First pass: close/downgrade evicted MJPEG streams before opening new ones
+    tiles.forEach((t) => {
       const cid = t.dataset.cameraId;
       const isAct = (cid === this.activeCameraId);
       t.classList.toggle('tile-active', isAct);
@@ -1851,14 +1947,19 @@ class SurveillanceApp {
         hint.textContent = isAct ? 'Click: Correct Target | Shift+Click: New Target' : 'Click: Focus this Feed';
       }
 
-      // Upgrade active camera to live MJPEG stream if it was using snapshot fallback
       const img = document.getElementById(`img-${cid}`);
-      if (img) {
-        if (isAct && !img.src.includes('/stream')) {
-          img.src = `${API.baseUrl}/api/camera/${encodeURIComponent(cid)}/stream?t=${Date.now()}`;
-        } else if (!isAct && this.cameras && this.cameras.length > 4 && img.src.includes('/stream')) {
-          img.src = `${API.baseUrl}/api/camera/${encodeURIComponent(cid)}/frame.jpg?t=${Date.now()}`;
-        }
+      if (img && !mjpegIds.has(cid) && img.src.includes('/stream')) {
+        img.src = '';
+        img.src = `${API.baseUrl}/api/camera/${encodeURIComponent(cid)}/frame.jpg?t=${Date.now()}`;
+      }
+    });
+
+    // Second pass: upgrade newly promoted cameras to MJPEG stream
+    tiles.forEach((t) => {
+      const cid = t.dataset.cameraId;
+      const img = document.getElementById(`img-${cid}`);
+      if (img && mjpegIds.has(cid) && !img.src.includes('/stream')) {
+        img.src = `${API.baseUrl}/api/camera/${encodeURIComponent(cid)}/stream?t=${Date.now()}`;
       }
     });
   }
@@ -1990,11 +2091,17 @@ class SurveillanceApp {
   }
 
   async refreshStatus(st = null) {
+    if (this._isClearingTarget || (this._suppressTelemetryUntil && Date.now() < this._suppressTelemetryUntil)) {
+      return;
+    }
     try {
       if (!st) {
         st = await API.getStatus();
       }
       if (!st) return;
+      if (this._isClearingTarget || (this._suppressTelemetryUntil && Date.now() < this._suppressTelemetryUntil)) {
+        return;
+      }
       this.currentStatus = st;
 
       const pendingGraceMs = 2000;
@@ -2328,11 +2435,17 @@ class SurveillanceApp {
   }
 
   async refreshGallery(g = null) {
+    if (this._isClearingTarget || (this._suppressTelemetryUntil && Date.now() < this._suppressTelemetryUntil)) {
+      return;
+    }
     try {
       if (!g) {
         g = await API.getGallery();
       }
       if (!g) return;
+      if (this._isClearingTarget || (this._suppressTelemetryUntil && Date.now() < this._suppressTelemetryUntil)) {
+        return;
+      }
 
       this.galleryCountBadge.textContent = `${g.size} / ${g.max_size}`;
 

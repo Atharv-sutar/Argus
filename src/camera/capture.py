@@ -99,17 +99,7 @@ class OpenCVCamera(BaseCamera):
                     self._is_closed = True
                     return
 
-                try:
-                    # Fix P-11: Set buffer size to 1 to prevent RTSP latency drift
-                    self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                    if self.width is not None and isinstance(src, int):
-                        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-                    if self.height is not None and isinstance(src, int):
-                        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-                    if self.fps is not None and isinstance(src, int):
-                        self._cap.set(cv2.CAP_PROP_FPS, self.fps)
-                except Exception as e:
-                    logger.debug(f"Could not set camera properties for {self.source}: {e}")
+                self._configure_capture_properties(src, context="open")
             except Exception as e:
                 logger.error(f"Exception opening video source {self.source}: {e}")
                 self._is_closed = True
@@ -204,6 +194,25 @@ class OpenCVCamera(BaseCamera):
                 sleep_time = 1.0 / float(fps)
                 time.sleep(sleep_time)
 
+    def _configure_capture_properties(self, src: Union[int, str], context: str = "open") -> None:
+        """Configure low-latency capture properties and request MJPG FOURCC on USB webcams."""
+        if self._cap is None or cv2 is None:
+            return
+        try:
+            # Fix P-11: Set buffer size to 1 to prevent RTSP latency drift
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if isinstance(src, int):
+                # Set MJPG before resolution/FPS so UVC webcams unlock high-FPS modes on Windows.
+                self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                if self.width is not None:
+                    self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+                if self.height is not None:
+                    self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+                if self.fps is not None:
+                    self._cap.set(cv2.CAP_PROP_FPS, self.fps)
+        except Exception as e:
+            logger.debug(f"Could not set camera properties ({context}) for {self.source}: {e}")
+
     def _reopen_stream(self) -> None:
         """Attempts to reopen the VideoCapture device on failure."""
         if cv2 is None or not self._running or self._is_closed:
@@ -241,17 +250,7 @@ class OpenCVCamera(BaseCamera):
                                 self.source = candidate
 
                 if self._cap and self._cap.isOpened():
-                    try:
-                        # Fix P-11: Set buffer size to 1 to prevent RTSP latency drift
-                        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                        if self.width is not None and isinstance(src, int):
-                            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-                        if self.height is not None and isinstance(src, int):
-                            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-                        if self.fps is not None and isinstance(src, int):
-                            self._cap.set(cv2.CAP_PROP_FPS, self.fps)
-                    except Exception as e:
-                        logger.debug(f"Could not set camera properties on reconnect for {self.source}: {e}")
+                    self._configure_capture_properties(src, context="reconnect")
                     self._consecutive_failures = 0
                     logger.info(f"Successfully reconnected to camera: {self.source}")
             except Exception as e:
