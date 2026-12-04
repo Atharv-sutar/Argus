@@ -54,6 +54,8 @@ logs/
 *.mkv
 
 # Databases & Runtime Artifacts
+configs/*.bak
+configs/*.tmp
 *.sqlite
 *.sqlite3
 *.db
@@ -65,5 +67,4 @@ test_exports/
 diagnostics/epfl_crops/
 
 recordings/
-test_footage/
 diagnostics/crops/

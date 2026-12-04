@@ -1,64 +1,257 @@
 # ============================================================
-# Argus Surveillance Operations Center - PowerShell Launcher
+# Argus Surveillance Operations Center - Fail-Proof PS Launcher
+# ============================================================
+# NOTE FOR FRESH WINDOWS MACHINES:
+# If Windows blocks running this file before it starts (ExecutionPolicy = Restricted),
+# run either:
+#   .\run.bat
+# or once in PowerShell:
+#   powershell -ExecutionPolicy Bypass -File .\run.ps1
 # ============================================================
 
-$repoDir = $PSScriptRoot
-Set-Location $repoDir
+$ErrorActionPreference = "Continue"
+
+function Wait-IfInteractiveOnError {
+    param([int]$ExitCode = 1)
+    if ($ExitCode -ne 0 -and -not $env:ARGUS_NO_PAUSE -and -not [Console]::IsInputRedirected) {
+        try {
+            Write-Host ""
+            Read-Host "Press Enter to exit" | Out-Null
+        } catch {}
+    }
+}
+
+function Unblock-RepoScripts {
+    param([string]$RootDir)
+    try {
+        Get-ChildItem -Path $RootDir -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+        $scriptsDir = Join-Path $RootDir "scripts"
+        if (Test-Path $scriptsDir) {
+            Get-ChildItem -Path $scriptsDir -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+        }
+        $venvScripts = Join-Path $RootDir ".venv\Scripts"
+        if (Test-Path $venvScripts) {
+            Get-ChildItem -Path $venvScripts -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+
+function Ensure-PowerShellScriptPolicy {
+    try {
+        $userPolicy = Get-ExecutionPolicy -Scope CurrentUser -ErrorAction SilentlyContinue
+        $machinePolicy = Get-ExecutionPolicy -Scope LocalMachine -ErrorAction SilentlyContinue
+        $effectivePolicy = Get-ExecutionPolicy -ErrorAction SilentlyContinue
+
+        $persistentBlocked = ($userPolicy -in @("Restricted", "AllSigned")) -or (
+            $userPolicy -eq "Undefined" -and $machinePolicy -in @("Restricted", "AllSigned", "Undefined")
+        )
+
+        if ($persistentBlocked -and -not [Console]::IsInputRedirected -and -not $env:ARGUS_NON_INTERACTIVE) {
+            Write-Host "[ARGUS] PowerShell script execution appears restricted on this user/device" -ForegroundColor Yellow
+            Write-Host "        (Effective=$effectivePolicy, CurrentUser=$userPolicy, LocalMachine=$machinePolicy)." -ForegroundColor DarkYellow
+            $answer = Read-Host "[ARGUS] Turn on 'RemoteSigned' for CurrentUser so run.ps1 and .venv activation work directly? [Y/n]"
+            if ([string]::IsNullOrWhiteSpace($answer) -or $answer.Trim().ToLower().StartsWith("y")) {
+                try {
+                    Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force -ErrorAction Stop
+                    Write-Host "[ARGUS] PowerShell script execution enabled (CurrentUser = RemoteSigned)." -ForegroundColor Green
+                } catch {
+                    Write-Host "[WARNING] Could not update CurrentUser ExecutionPolicy ($($_.Exception.Message))." -ForegroundColor Yellow
+                    Write-Host "          Using process-level bypass for this launch instead." -ForegroundColor Yellow
+                }
+            } else {
+                Write-Host "[ARGUS] Skipping permanent policy change; using process-level bypass for this session." -ForegroundColor Cyan
+            }
+        }
+
+        # Ensure current process can always dot-source .venv\Scripts\Activate.ps1
+        Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force -ErrorAction SilentlyContinue
+    } catch {}
+}
 
 function Test-WorkingPython {
     param([string]$ExePath)
     if (-not $ExePath) { return $false }
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
+    if ($ExePath -match '[\\/]Microsoft[\\/]WindowsApps[\\/]') { return $false }
     try {
-        & $ExePath -c "import sys" 2>$null
+        & $ExePath -c "import sys, venv, ensurepip; raise SystemExit(0 if sys.version_info >= (3, 10) else 2)" 2>$null
         return ($LASTEXITCODE -eq 0)
     } catch {
         return $false
     }
 }
 
-# 1. Locate a working Python interpreter (.venv first, then PATH)
-$venvPython = Join-Path $repoDir ".venv\Scripts\python.exe"
-$pythonCmd = $null
-
-if ((Test-Path $venvPython) -and (Test-WorkingPython $venvPython)) {
-    $pythonCmd = $venvPython
-} else {
-    foreach ($candidate in @("python", "py")) {
-        $cmdObj = Get-Command $candidate -ErrorAction SilentlyContinue
-        if ($cmdObj -and (Test-WorkingPython $cmdObj.Source)) {
-            $pythonCmd = $cmdObj.Source
-            break
+function Test-HealthyVenv {
+    param([string]$VenvDir)
+    $venvPy = Join-Path $VenvDir "Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $venvPy -PathType Leaf)) { return $false }
+    $cfgPath = Join-Path $VenvDir "pyvenv.cfg"
+    if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
+        try {
+            $homeLine = Get-Content -LiteralPath $cfgPath -ErrorAction Stop | Where-Object { $_ -match '^\s*home\s*=' } | Select-Object -First 1
+            if ($homeLine) {
+                $homeDir = ($homeLine -split '=', 2)[1].Trim()
+                if ($homeDir -and -not (Test-Path -LiteralPath $homeDir)) {
+                    Write-Host "[ARGUS] Existing .venv points to missing Python home '$homeDir'; rebuilding cleanly..." -ForegroundColor Yellow
+                    return $false
+                }
+            }
+        } catch {
+            return $false
         }
     }
+    return (Test-WorkingPython $venvPy)
 }
 
-# 2. If Python is missing, attempt automatic installation via winget
-if (-not $pythonCmd) {
-    Write-Host "[ARGUS] Python was not found in system PATH." -ForegroundColor Yellow
-    Write-Host "[ARGUS] Installing Python 3.12 via Windows Package Manager (winget)..." -ForegroundColor Cyan
-    try {
-        winget install Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
-        $installedPy312 = Join-Path $env:LocalAppData "Programs\Python\Python312\python.exe"
-        if ((Test-Path $installedPy312) -and (Test-WorkingPython $installedPy312)) {
-            $pythonCmd = $installedPy312
-        } else {
-            $cmdObj = Get-Command python -ErrorAction SilentlyContinue
-            if ($cmdObj -and (Test-WorkingPython $cmdObj.Source)) {
-                $pythonCmd = $cmdObj.Source
+function Find-HostPython {
+    $candidates = New-Object System.Collections.Generic.List[string]
+
+    # 1. Windows 'py' launcher (prefer Python 3.12 / 3.11 / 3.10 for cleanest binary ML wheels)
+    $pyLauncher = Get-Command "py" -ErrorAction SilentlyContinue
+    if ($pyLauncher) {
+        foreach ($ver in @("-3.12", "-3.11", "-3.10", "-3")) {
+            try {
+                $exe = & $pyLauncher.Source $ver -c "import sys; print(sys.executable)" 2>$null
+                if ($LASTEXITCODE -eq 0 -and $exe) {
+                    $candidates.Add($exe.Trim())
+                }
+            } catch {}
+        }
+    }
+
+    # 2. Standard per-user and system-wide Python install locations
+    $roots = @($env:LocalAppData, $env:ProgramFiles, ${env:ProgramFiles(x86)}, "C:")
+    foreach ($root in $roots) {
+        if (-not $root) { continue }
+        foreach ($sub in @(
+            "Programs\Python\Python312\python.exe",
+            "Programs\Python\Python311\python.exe",
+            "Programs\Python\Python310\python.exe",
+            "Python\Python312\python.exe",
+            "Python\Python311\python.exe",
+            "Python\Python310\python.exe",
+            "Python312\python.exe",
+            "Python311\python.exe",
+            "Python310\python.exe"
+        )) {
+            $p = Join-Path $root $sub
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                $candidates.Add($p)
             }
         }
-    } catch {
-        Write-Host "[CRITICAL] Could not install Python automatically. Please install Python 3.11+ from https://www.python.org/downloads/" -ForegroundColor Red
-        exit 1
     }
+
+    # 3. Any python / python3 executables on PATH
+    foreach ($name in @("python", "python3")) {
+        $cmds = Get-Command $name -All -ErrorAction SilentlyContinue
+        foreach ($c in $cmds) {
+            if ($c.Source) { $candidates.Add($c.Source) }
+        }
+    }
+
+    foreach ($cand in ($candidates | Select-Object -Unique)) {
+        if (Test-WorkingPython $cand) {
+            return $cand
+        }
+    }
+    return $null
 }
 
-if (-not $pythonCmd) {
-    Write-Host "[CRITICAL] No working Python interpreter found. Please install Python 3.11+ and re-run." -ForegroundColor Red
-    exit 1
+$finalCode = 1
+try {
+    $repoDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+    Set-Location -LiteralPath $repoDir
+
+    Unblock-RepoScripts -RootDir $repoDir
+    Ensure-PowerShellScriptPolicy
+
+    $venvDir = Join-Path $repoDir ".venv"
+    $venvPython = Join-Path $venvDir "Scripts\python.exe"
+    $venvActivate = Join-Path $venvDir "Scripts\Activate.ps1"
+    $activePython = $null
+
+    if (Test-HealthyVenv $venvDir) {
+        $activePython = $venvPython
+    } else {
+        $hostPython = Find-HostPython
+
+        if (-not $hostPython) {
+            Write-Host "[ARGUS] No compatible Python 3.10+ interpreter found on this system." -ForegroundColor Yellow
+            $wingetCmd = Get-Command "winget" -ErrorAction SilentlyContinue
+            if ($wingetCmd) {
+                $doInstall = $true
+                if (-not [Console]::IsInputRedirected -and -not $env:ARGUS_NON_INTERACTIVE) {
+                    $ans = Read-Host "[ARGUS] Install Python 3.12 automatically via winget? [Y/n]"
+                    $doInstall = ([string]::IsNullOrWhiteSpace($ans) -or $ans.Trim().ToLower().StartsWith("y"))
+                }
+                if ($doInstall) {
+                    Write-Host "[ARGUS] Installing Python 3.12 via Windows Package Manager (winget)..." -ForegroundColor Cyan
+                    & $wingetCmd.Source install Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
+                    # Reload Machine + User PATH so newly installed Python is visible in this shell
+                    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+                    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+                    $env:Path = "$machinePath;$userPath"
+                    $hostPython = Find-HostPython
+                }
+            }
+        }
+
+        if (-not $hostPython) {
+            Write-Host "[CRITICAL] Could not find or install Python 3.10+." -ForegroundColor Red
+            Write-Host "           Please install Python 3.11 or 3.12 from https://www.python.org/downloads/ (check 'Add python.exe to PATH'), then re-run." -ForegroundColor Yellow
+            Wait-IfInteractiveOnError -ExitCode 1
+            exit 1
+        }
+
+        Write-Host "[ARGUS] Using host Python: $hostPython" -ForegroundColor Cyan
+        if (Test-Path -LiteralPath $venvDir) {
+            Write-Host "[ARGUS] Removing stale or incomplete .venv before rebuilding..." -ForegroundColor Yellow
+            Remove-Item -LiteralPath $venvDir -Recurse -Force -ErrorAction Stop
+        }
+
+        Write-Host "[ARGUS] Creating project virtual environment at '$venvDir'..." -ForegroundColor Cyan
+        & $hostPython -m venv $venvDir
+        if ($LASTEXITCODE -ne 0 -or -not (Test-WorkingPython $venvPython)) {
+            throw "Failed to create virtual environment (.venv) using '$hostPython' (exit=$LASTEXITCODE)."
+        }
+        $activePython = $venvPython
+    }
+
+    # Activate .venv in this PowerShell session if not already active
+    $needActivate = $true
+    if ($env:VIRTUAL_ENV) {
+        try {
+            if ((Resolve-Path -LiteralPath $env:VIRTUAL_ENV).Path -eq (Resolve-Path -LiteralPath $venvDir).Path) {
+                $needActivate = $false
+            }
+        } catch {}
+    }
+
+    if ($needActivate -and (Test-Path -LiteralPath $venvActivate -PathType Leaf)) {
+        try {
+            Unblock-File -LiteralPath $venvActivate -ErrorAction SilentlyContinue
+            . $venvActivate
+            Write-Host "[ARGUS] Activated virtual environment (.venv)." -ForegroundColor Green
+        } catch {
+            Write-Host "[WARNING] Could not activate .venv in PowerShell ($($_.Exception.Message)); continuing directly via '$activePython'." -ForegroundColor Yellow
+        }
+    }
+
+    $bootstrapScript = Join-Path $repoDir "scripts\bootstrap.py"
+    if (-not (Test-Path -LiteralPath $bootstrapScript -PathType Leaf)) {
+        throw "Bootstrapper not found at '$bootstrapScript'. Re-extract the repository completely."
+    }
+
+    & $activePython $bootstrapScript @args
+    $finalCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+} catch {
+    Write-Host ""
+    Write-Host "[CRITICAL] Argus launcher encountered an unexpected error:" -ForegroundColor Red
+    Write-Host "           $($_.Exception.Message)" -ForegroundColor Red
+    $finalCode = 1
 }
 
-# 3. Launch self-healing bootstrapper with proper argument splatting
-$bootstrapScript = Join-Path $repoDir "scripts\bootstrap.py"
-& $pythonCmd $bootstrapScript @args
-exit $LASTEXITCODE
+if ($finalCode -ne 0) {
+    Wait-IfInteractiveOnError -ExitCode $finalCode
+}
+exit $finalCode

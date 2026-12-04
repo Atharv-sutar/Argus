@@ -3,29 +3,16 @@
   "cameras": [
     {
       "camera_id": "cam_0",
-      "name": "ACER HD User Facing",
+      "name": "Primary Camera",
       "source": 0,
       "source_type": "webcam",
       "enabled": true,
-      "position_x": 257.5,
-      "position_y": 89.16666666666667,
+      "position_x": 240.0,
+      "position_y": 180.0,
       "floor": null,
       "zone": null,
       "group": null,
-      "description": "Default Built-in Webcam"
-    },
-    {
-      "camera_id": "cam_1",
-      "name": "EOS Webcam Utility",
-      "source": 1,
-      "source_type": "webcam",
-      "enabled": true,
-      "position_x": 626.3139880338896,
-      "position_y": 98.47364417853089,
-      "floor": null,
-      "zone": null,
-      "group": null,
-      "description": "Canon EOS Camera"
+      "description": "Default local webcam (index 0)"
     },
     {
       "camera_id": "cam_sim_1",
@@ -33,38 +20,26 @@
       "source": "synthetic:hallway",
       "source_type": "synthetic",
       "enabled": true,
-      "position_x": -136.35284368358276,
-      "position_y": 87.82083350510923,
+      "position_x": 540.0,
+      "position_y": 180.0,
       "floor": null,
       "zone": null,
       "group": null,
-      "description": null
+      "description": "Portable built-in simulated feed for multi-camera demos"
     }
   ],
   "edges": [
     {
       "source_camera_id": "cam_0",
-      "target_camera_id": "cam_1",
+      "target_camera_id": "cam_sim_1",
       "source": "cam_0",
-      "target": "cam_1",
+      "target": "cam_sim_1",
       "edge_type": "adjacent",
       "direction": "bidirectional",
       "enabled": true,
       "expected_min_transition_s": 1.0,
       "expected_typical_transition_s": 5.0,
       "expected_max_transition_s": 30.0
-    },
-    {
-      "source_camera_id": "cam_sim_1",
-      "target_camera_id": "cam_0",
-      "source": "cam_sim_1",
-      "target": "cam_0",
-      "edge_type": "adjacent",
-      "direction": "bidirectional",
-      "enabled": true,
-      "expected_min_transition_s": null,
-      "expected_typical_transition_s": null,
-      "expected_max_transition_s": null
     }
   ],
   "background_map": null

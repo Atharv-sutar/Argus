@@ -19,7 +19,7 @@
 
 ### Windows Launchers (Recommended)
 
-From PowerShell or Command Prompt (auto-creates/uses `.venv`, checks dependencies, and opens the dashboard):
+From PowerShell or Command Prompt (auto-creates/activates `.venv`, detects NVIDIA CUDA vs CPU hardware, installs matching dependencies/weights, and opens the dashboard):
 
 ```powershell
 # PowerShell
@@ -27,9 +27,11 @@ From PowerShell or Command Prompt (auto-creates/uses `.venv`, checks dependencie
 ```
 
 ```cmd
-:: Windows Command Prompt (CMD)
+:: Windows Command Prompt (CMD) — also works if PowerShell scripts are restricted on a new PC
 run.bat
 ```
+
+> **Downloaded as a GitHub ZIP on a new PC?** If Windows blocks `.\run.ps1` before it runs (`ExecutionPolicy = Restricted` or ZIP security lock), double-click **`run.bat`** or run `powershell -ExecutionPolicy Bypass -File .\run.ps1` once — Argus will prompt to enable `RemoteSigned` for your user account and unblock `.ps1` scripts automatically.
 
 Common launch flags work with both `.\run.ps1` and `run.bat`:
 

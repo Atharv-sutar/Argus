@@ -104,6 +104,7 @@ def ensure_technologies(config: AppConfig) -> None:
                     _ensure_package("onnxruntime-gpu")
                 else:
                     _ensure_package("onnxruntime")
-    _ensure_package("nvidia-ml-py")
+    if _has_cuda_hardware(config):
+        _ensure_package("nvidia-ml-py")
 
     logger.info("Dynamic dependencies verified.")
