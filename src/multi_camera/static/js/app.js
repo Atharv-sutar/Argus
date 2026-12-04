@@ -415,12 +415,16 @@ class SurveillanceApp {
         }
         if (this.graphCanvas) {
           this.graphCanvas.targetState = 'UNSELECTED';
+          this.graphCanvas.candidateScores = {};
+          this.graphCanvas.transitHistory = [];
           if (this.graphCanvas.searchProgress) {
             this.graphCanvas.searchProgress.state = 'idle';
             this.graphCanvas.searchProgress.active_cameras = [];
             this.graphCanvas.searchProgress.search_radius = 0;
           }
-          this.graphCanvas.render();
+          if (typeof this.graphCanvas.draw === 'function') {
+            this.graphCanvas.draw();
+          }
         }
 
         await API.clearTarget();

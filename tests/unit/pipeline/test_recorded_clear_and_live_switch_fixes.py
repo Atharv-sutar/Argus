@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import threading
@@ -295,17 +296,30 @@ def test_capture_configures_mjpg_before_resolution_on_webcam(monkeypatch):
 
 
 def test_frontend_app_js_syntax_and_controls_guards():
-    """Validate app.js JS syntax and verify target-clear, stream-cap, and standby-click invariants."""
-    app_js = Path("src/multi_camera/static/js/app.js")
+    """Validate JS syntax and verify target-clear, stream-cap, standby-click, and GraphCanvas method contracts."""
+    js_dir = Path("src/multi_camera/static/js")
+    app_js = js_dir / "app.js"
+    graph_js = js_dir / "graph.js"
     content = app_js.read_text(encoding="utf-8")
+    graph_content = graph_js.read_text(encoding="utf-8")
 
     node_bin = shutil.which("node")
     if node_bin:
-        proc = subprocess.run([node_bin, "--check", str(app_js)], capture_output=True, text=True)
-        assert proc.returncode == 0, f"app.js syntax error:\n{proc.stderr}"
+        for js_file in sorted(js_dir.glob("*.js")):
+            proc = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"{js_file.name} syntax error:\n{proc.stderr}"
 
     assert "closeMatrixStreams()" in content
     assert "_selectMjpegCameraIds(maxStreams = 3)" in content
     assert "_isClearingTarget" in content
     assert "isNonTextInput" in content
     assert "if (!isCurrentlyActive && !e.shiftKey)" in content
+    assert "graphCanvas.render(" not in content, "clearTargetFn must call graphCanvas.draw(), not nonexistent render()"
+
+    # Verify every method invoked on graphCanvas across UI JS files exists on GraphCanvas
+    defined_methods = set(re.findall(r"^\s*(?:async\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(", graph_content, re.MULTILINE))
+    for js_file in (app_js, js_dir / "camera.js", js_dir / "inspector.js"):
+        src_text = js_file.read_text(encoding="utf-8")
+        called_methods = set(re.findall(r"graphCanvas\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", src_text))
+        missing = called_methods - defined_methods
+        assert not missing, f"{js_file.name} invokes missing GraphCanvas methods: {sorted(missing)}"
