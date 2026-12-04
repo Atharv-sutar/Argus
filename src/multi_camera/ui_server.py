@@ -306,6 +306,18 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 return True
         return False
 
+    def _build_pending_handoff_payload(self) -> Optional[Dict[str, Any]]:
+        if self.runtime_pipeline is None:
+            return None
+        p_cam = getattr(self.runtime_pipeline, "_pending_handoff_cam", None)
+        t_state = getattr(self.runtime_pipeline, "target_state", "UNSELECTED")
+        if p_cam and t_state == "UNCERTAIN":
+            return {
+                "camera_id": p_cam,
+                "similarity": getattr(self.runtime_pipeline, "_pending_handoff_sim", 0.0),
+            }
+        return None
+
     def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
@@ -611,6 +623,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     telemetry = self.runtime_pipeline.get_telemetry()
                     import dataclasses
                     status_data = dataclasses.asdict(telemetry)
+                    status_data["pending_handoff"] = self._build_pending_handoff_payload()
                     self._send_json(status_data)
                 else:
                     self._send_json({
@@ -773,12 +786,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                             max_items = getattr(gallery, "max_size", 100) if gallery else 100
                             thumbnails = gallery.get_thumbnails(max_count=max_items) if gallery else []
                             
-                            pending_handoff = None
-                            if getattr(self.runtime_pipeline, "target_state", "UNSELECTED") == "UNCERTAIN":
-                                pending_handoff = {
-                                    "camera_id": getattr(self.runtime_pipeline, "_pending_handoff_cam", None),
-                                    "similarity": getattr(self.runtime_pipeline, "_pending_handoff_sim", 0.0)
-                                }
+                            pending_handoff = self._build_pending_handoff_payload()
                                 
                             import dataclasses
                             telemetry = self.runtime_pipeline.get_telemetry()

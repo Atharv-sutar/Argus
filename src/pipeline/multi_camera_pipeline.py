@@ -189,6 +189,12 @@ class MultiCameraPipeline:
         self._suppressed_handoff_until: float = 0.0
         self._target_lost_timestamp: float = 0.0
         self._handoff_timestamp: float = 0.0
+        self._pending_handoff_timestamp: float = 0.0
+        self._last_handoff_prompt_time: float = 0.0
+        self._handoff_prompts_this_search: int = 0
+        self._rejected_handoff_cams: Dict[str, float] = {}
+        self._rejected_handoff_tracks: Dict[Tuple[str, int], float] = {}
+        self._handoff_source_cooldowns: Dict[str, float] = {}
         self._is_running: bool = True
         self._is_paused: bool = False
         self._pipeline_lock: threading.RLock = threading.RLock()
@@ -1132,6 +1138,7 @@ class MultiCameraPipeline:
             self._active_camera_id = enabled_ids[0] if enabled_ids else None
         self._suppressed_handoff_cam = None
         self._suppressed_handoff_until = 0.0
+        self._reset_handoff_throttles()
         self.search_manager.reset()
         self._deactivate_search_cameras()
         self._last_candidate_scores.clear()
@@ -1550,6 +1557,20 @@ class MultiCameraPipeline:
 
         active_track_res = None
 
+        # 2.5 Check stale pending confirmation prompt timeout (auto-dismiss unanswered prompts)
+        target = self.target_manager.target
+        if (
+            getattr(self, "_pending_handoff_cam", None) is not None
+            and target.state == TargetState.UNCERTAIN
+            and getattr(self, "_pending_handoff_timestamp", 0.0) > 0.0
+            and (now - self._pending_handoff_timestamp) > 12.0
+        ):
+            expired_cam = self._pending_handoff_cam
+            logger.info(f"[MULTI-CAM HANDOFF] Pending handoff confirmation for '{expired_cam}' expired; resuming search.")
+            self.target_manager.target.state = TargetState.SEARCHING
+            self.search_manager.on_candidate_lost(expired_cam)
+            self._clear_pending_handoff()
+
         # 3. Process Active Camera Main-Thread Logic
         if active_cam_id and active_cam_id in phase1_results:
             _, role, frame, ts_ms, track_res = phase1_results[active_cam_id]
@@ -1600,6 +1621,7 @@ class MultiCameraPipeline:
                         self._deactivate_search_cameras()
                 elif not self.search_manager.is_searching:
                     self._target_lost_timestamp = now
+                    self._handoff_prompts_this_search = 0
                     search_cams = self.search_manager.on_target_lost(self._active_camera_id)
                     if search_cams:
                         logger.info(f"[MULTI-CAM] Target LOST on camera '{self._active_camera_id}'. Initiating graph search on {len(search_cams)} adjacent cameras.")
@@ -1612,6 +1634,7 @@ class MultiCameraPipeline:
                     elif expansion == []:
                         logger.warning("[MULTI-CAM] Multi-camera search timed out without recovery. Target LOST_PERMANENTLY.")
                         self.target_manager.target.state = TargetState.LOST_PERMANENTLY
+                        self._clear_pending_handoff()
                         self._deactivate_search_cameras()
                     
         # 5. Process Search Cameras Main-Thread Logic
@@ -1620,8 +1643,17 @@ class MultiCameraPipeline:
         candidate_recovered_crop = None
         candidate_recovered_emb = None
 
+        uncertain_min_thresh = max(self.config.reid.uncertain_band_min, self.config.reid.match_threshold)
+        auto_accept_thresh = self._reacquisition_threshold
+        source_cooldowns = getattr(self, "_handoff_source_cooldowns", {})
+        rejected_cams = getattr(self, "_rejected_handoff_cams", {})
+        rejected_tracks = getattr(self, "_rejected_handoff_tracks", {})
+
         for cid, (_, role, frame, ts_ms, track_res) in phase1_results.items():
             if role == "search" and frame is not None and track_res is not None:
+                if now < source_cooldowns.get(cid, 0.0):
+                    self.search_manager.on_candidate_lost(cid)
+                    continue
                 s_worker = self._workers.get(cid)
                 if not s_worker:
                     continue
@@ -1647,12 +1679,15 @@ class MultiCameraPipeline:
                         track_res=track_res,
                         precomputed_candidates=precomp_cands
                     )
-                    if rec_track is not None and rec_sim >= self.config.reid.uncertain_band_min:
+                    if rec_track is not None and rec_sim >= uncertain_min_thresh:
+                        if now < rejected_tracks.get((cid, rec_track.track_id), 0.0) or now < rejected_cams.get(cid, 0.0):
+                            self.search_manager.on_candidate_lost(cid)
+                            continue
                         decision = self.search_manager.on_candidate_found(
                             cid, 
                             rec_sim, 
-                            uncertain_min=self.config.reid.uncertain_band_min, 
-                            auto_accept_min=self.config.reid.auto_add_threshold,
+                            uncertain_min=uncertain_min_thresh, 
+                            auto_accept_min=auto_accept_thresh,
                             track_id=rec_track.track_id,
                         )
                         if getattr(self, "decision_logger", None) and self.decision_logger.enabled:
@@ -1687,16 +1722,33 @@ class MultiCameraPipeline:
                             candidate_recovered_emb = rec_emb
                             break
                         elif decision == HandoffDecision.UNCERTAIN:
-                            logger.info(f"[MULTI-CAM RECOVERY] Handoff UNCERTAIN on '{cid}' (Track={rec_track.track_id}, sim={rec_sim:.3f}). Requesting human confirmation.")
-                            self.target_manager.target.state = TargetState.UNCERTAIN
-                            self.target_manager.target.last_known_box = rec_track.box
-                            # Store candidate details for UI
-                            self._pending_handoff_cam = cid
-                            self._pending_handoff_track = rec_track
-                            self._pending_handoff_crop = rec_crop
-                            self._pending_handoff_emb = rec_emb
-                            self._pending_handoff_sim = rec_sim
-                            break
+                            max_prompts = int(getattr(self.search_config, "max_handoff_prompts", 1))
+                            prompt_cd = float(getattr(self.search_config, "handoff_prompt_cooldown_s", 20.0))
+                            prompts_used = int(getattr(self, "_handoff_prompts_this_search", 0))
+                            last_prompt = float(getattr(self, "_last_handoff_prompt_time", 0.0))
+                            can_prompt = (
+                                not getattr(self, "_pending_handoff_cam", None)
+                                and prompts_used < max_prompts
+                                and (now - last_prompt) >= prompt_cd
+                            )
+                            if can_prompt:
+                                logger.info(
+                                    f"[MULTI-CAM RECOVERY] Handoff UNCERTAIN on '{cid}' (Track={rec_track.track_id}, sim={rec_sim:.3f}). "
+                                    f"Requesting human confirmation ({prompts_used + 1}/{max_prompts})."
+                                )
+                                self.target_manager.target.state = TargetState.UNCERTAIN
+                                self.target_manager.target.last_known_box = rec_track.box
+                                self._pending_handoff_cam = cid
+                                self._pending_handoff_track = rec_track
+                                self._pending_handoff_crop = rec_crop
+                                self._pending_handoff_emb = rec_emb
+                                self._pending_handoff_sim = rec_sim
+                                self._pending_handoff_timestamp = now
+                                self._last_handoff_prompt_time = now
+                                self._handoff_prompts_this_search = prompts_used + 1
+                                break
+                            else:
+                                self.search_manager.on_candidate_lost(cid)
                         else:
                             logger.debug(f"[MULTI-CAM RECOVERY] Candidate sighting on '{cid}' (Track={rec_track.track_id}, sim={rec_sim:.3f}), WAITING for more frames...")
                     else:
@@ -1776,6 +1828,26 @@ class MultiCameraPipeline:
     def _reset_state_enabled(self) -> bool:
         return bool(getattr(getattr(self.config, "fixes", None), "reset_state_on_target_change", False))
 
+    def _clear_pending_handoff(self) -> None:
+        """Clear pending cross-camera handoff confirmation prompt payload."""
+        self._pending_handoff_cam = None
+        self._pending_handoff_track = None
+        self._pending_handoff_crop = None
+        self._pending_handoff_emb = None
+        self._pending_handoff_sim = 0.0
+        self._pending_handoff_timestamp = 0.0
+
+    def _reset_handoff_throttles(self) -> None:
+        """Clear handoff cooldown/prompt counters when operator resets or locks a target."""
+        self._handoff_prompts_this_search = 0
+        self._last_handoff_prompt_time = 0.0
+        if getattr(self, "_rejected_handoff_cams", None) is not None:
+            self._rejected_handoff_cams.clear()
+        if getattr(self, "_rejected_handoff_tracks", None) is not None:
+            self._rejected_handoff_tracks.clear()
+        if getattr(self, "_handoff_source_cooldowns", None) is not None:
+            self._handoff_source_cooldowns.clear()
+
     def _reset_target_runtime_state(self) -> None:
         """fixes.reset_state_on_target_change: forget decision state tied to the previous target."""
         self._switch_consensus.clear()
@@ -1783,11 +1855,8 @@ class MultiCameraPipeline:
         self._last_candidate_scores.clear()
         self._post_occlusion_reverify_pending = False
         self._locked_track_blurred = False
-        self._pending_handoff_cam = None
-        self._pending_handoff_track = None
-        self._pending_handoff_crop = None
-        self._pending_handoff_emb = None
-        self._pending_handoff_sim = 0.0
+        self._clear_pending_handoff()
+        self._reset_handoff_throttles()
         self._evidence_engine.clear()
         if getattr(self, "_bystander_history", None) is not None:
             self._bystander_history.clear()
@@ -1856,6 +1925,8 @@ class MultiCameraPipeline:
             self._last_candidate_scores.clear()
             self._switch_consensus.clear()
             self._current_track_misses = 0
+            return
+        if target.state == TargetState.UNCERTAIN and getattr(self, "_pending_handoff_cam", None):
             return
 
         # Capture state to detect transitions
@@ -2560,6 +2631,14 @@ class MultiCameraPipeline:
                 self.route_recorder.log_event(old_camera_id, recovered_track.track_id, stream_ts, "exit", (0,0,0,0), 1.0, False)
             self.route_recorder.log_event(new_camera_id, recovered_track.track_id, stream_ts, "handoff", b, 1.0, False)
 
+        self._clear_pending_handoff()
+        self._handoff_prompts_this_search = 0
+        if old_camera_id and old_camera_id != new_camera_id:
+            if not hasattr(self, "_handoff_source_cooldowns") or self._handoff_source_cooldowns is None:
+                self._handoff_source_cooldowns = {}
+            bounce_delay_s = max(5.0, float(getattr(self.search_config, "handoff_confirm_delay_s", 2.0)))
+            self._handoff_source_cooldowns[old_camera_id] = self._handoff_timestamp + bounce_delay_s
+
         self.search_manager.reset()
         self._deactivate_search_cameras()
         self._target_lost_timestamp = 0.0
@@ -2966,21 +3045,17 @@ class MultiCameraPipeline:
     @_serialized
     def confirm_handoff(self) -> bool:
         """Called by UI to explicitly confirm a pending handoff."""
-        if self.target_manager.target.state == TargetState.UNCERTAIN and getattr(self, '_pending_handoff_cam', None):
-            cid = self._pending_handoff_cam
-            track = self._pending_handoff_track
-            crop = self._pending_handoff_crop
-            emb = self._pending_handoff_emb
+        cid = getattr(self, "_pending_handoff_cam", None)
+        if cid:
+            track = getattr(self, "_pending_handoff_track", None)
+            crop = getattr(self, "_pending_handoff_crop", None)
+            emb = getattr(self, "_pending_handoff_emb", None)
+            self._last_handoff_prompt_time = time.time()
             if track is not None:
                 logger.info(f"[MULTI-CAM HANDOFF] Human CONFIRMED handoff to '{cid}' for Track #{track.track_id}")
                 self._perform_handoff(cid, track, crop, emb)
-            
-            # Clear pending states
-            self._pending_handoff_cam = None
-            self._pending_handoff_track = None
-            self._pending_handoff_crop = None
-            self._pending_handoff_emb = None
-            
+
+            self._clear_pending_handoff()
             if self.playback_controller:
                 self.playback_controller.play()
             return True
@@ -2992,19 +3067,27 @@ class MultiCameraPipeline:
 
     @_serialized
     def reject_handoff(self) -> bool:
-        """Called by UI to reject a pending handoff."""
-        if self.target_manager.target.state == TargetState.UNCERTAIN and getattr(self, '_pending_handoff_cam', None):
-            cid = self._pending_handoff_cam
+        """Called by UI to reject a pending handoff and suppress immediate re-prompts."""
+        cid = getattr(self, "_pending_handoff_cam", None)
+        if cid:
+            track = getattr(self, "_pending_handoff_track", None)
             logger.info(f"[MULTI-CAM HANDOFF] Human REJECTED handoff to '{cid}'")
-            
-            self.target_manager.target.state = TargetState.SEARCHING
+            now = time.time()
+            reject_cd = float(getattr(getattr(self, "search_config", None), "handoff_reject_cooldown_s", 30.0))
+            if not hasattr(self, "_rejected_handoff_cams") or self._rejected_handoff_cams is None:
+                self._rejected_handoff_cams = {}
+            if not hasattr(self, "_rejected_handoff_tracks") or self._rejected_handoff_tracks is None:
+                self._rejected_handoff_tracks = {}
+            self._rejected_handoff_cams[cid] = now + reject_cd
+            if track is not None:
+                self._rejected_handoff_tracks[(cid, track.track_id)] = now + reject_cd
+            self._last_handoff_prompt_time = now
+
+            if self.target_manager.target.state == TargetState.UNCERTAIN:
+                self.target_manager.target.state = TargetState.SEARCHING
             self.search_manager.on_candidate_lost(cid)
-            
-            self._pending_handoff_cam = None
-            self._pending_handoff_track = None
-            self._pending_handoff_crop = None
-            self._pending_handoff_emb = None
-            
+            self._clear_pending_handoff()
+
             if self.playback_controller:
                 self.playback_controller.play()
             return True

@@ -140,6 +140,9 @@ class SearchConfig:
     confirmation_frames: int = 3
 
     handoff_confirm_delay_s: float = 2.0
+    handoff_prompt_cooldown_s: float = 20.0
+    handoff_reject_cooldown_s: float = 30.0
+    max_handoff_prompts: int = 1
 
 
 

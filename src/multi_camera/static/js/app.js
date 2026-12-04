@@ -115,19 +115,47 @@ class SurveillanceApp {
     
     if (btnHandoffConfirm) {
       btnHandoffConfirm.addEventListener('click', async () => {
+        btnHandoffConfirm.disabled = true;
+        if (btnHandoffReject) btnHandoffReject.disabled = true;
+        this._suppressTelemetryUntil = Date.now() + 1000;
+        if (this.currentStatus) this.currentStatus.pending_handoff = null;
+        if (handoffOverlay) handoffOverlay.style.display = 'none';
         try {
-          await fetch('/api/handoff/confirm', { method: 'POST' });
-          if(handoffOverlay) handoffOverlay.style.display = 'none';
-        } catch (err) { console.error('Handoff confirm error', err); }
+          const res = await fetch('/api/handoff/confirm', { method: 'POST' });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+        } catch (err) {
+          console.error('Handoff confirm error', err);
+        } finally {
+          this._suppressTelemetryUntil = 0;
+          btnHandoffConfirm.disabled = false;
+          if (btnHandoffReject) btnHandoffReject.disabled = false;
+        }
+        await this.refreshStatus();
       });
     }
 
     if (btnHandoffReject) {
       btnHandoffReject.addEventListener('click', async () => {
+        btnHandoffReject.disabled = true;
+        if (btnHandoffConfirm) btnHandoffConfirm.disabled = true;
+        this._suppressTelemetryUntil = Date.now() + 1000;
+        if (this.currentStatus) this.currentStatus.pending_handoff = null;
+        if (handoffOverlay) handoffOverlay.style.display = 'none';
         try {
-          await fetch('/api/handoff/reject', { method: 'POST' });
-          if(handoffOverlay) handoffOverlay.style.display = 'none';
-        } catch (err) { console.error('Handoff reject error', err); }
+          const res = await fetch('/api/handoff/reject', { method: 'POST' });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+        } catch (err) {
+          console.error('Handoff reject error', err);
+        } finally {
+          this._suppressTelemetryUntil = 0;
+          btnHandoffReject.disabled = false;
+          if (btnHandoffConfirm) btnHandoffConfirm.disabled = false;
+        }
+        await this.refreshStatus();
       });
     }
 

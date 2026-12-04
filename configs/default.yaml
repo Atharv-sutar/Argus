@@ -65,6 +65,9 @@ multi_camera:
     total_recovery_timeout_s: 30.0
     confirmation_frames: 3
     handoff_confirm_delay_s: 2.0
+    handoff_prompt_cooldown_s: 20.0
+    handoff_reject_cooldown_s: 30.0
+    max_handoff_prompts: 1
   ui_port: 8765
 storage:
   db_path: data/identities.db
