@@ -62,6 +62,7 @@ Common launch flags work with both `.\run.ps1` and `run.bat`:
 Documentation is strictly split between **human/developer docs** (`README.md`, `docs/`) and **AI coding-agent instructions/memory** (`AGENTS.md`, `.agents/`):
 
 ### For Users & Engineers
+- [**Project Expo & Tech Stack Quick Reference**](file:///e:/MAJOR_PROJECT/Project/docs/EXPO_GUIDE.md) — Concise 30-second pitch, how ReID/storage/comparison work, and every technology explained (`Tech : Role`) by group.
 - [**User & Operations Guide**](file:///e:/MAJOR_PROJECT/Project/docs/USER_GUIDE.md) — Detailed launch modes, CLI options, Web UI controls, case workflows, and troubleshooting.
 - [**Manual Testing Guide**](file:///e:/MAJOR_PROJECT/Project/docs/TESTING_GUIDE.md) — Physical webcam/RTSP verification protocols for discovery, 360° ReID, occlusion, and cross-camera handoffs.
 - [**System Architecture**](file:///e:/MAJOR_PROJECT/Project/docs/ARCHITECTURE.md) — Module layout, processing pipeline data flow, ReID design rationale, and multi-camera search architecture.
