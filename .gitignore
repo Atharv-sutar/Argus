@@ -37,6 +37,7 @@ coverage.xml
 htmlcov/
 pytestdebug.log
 *.log
+test_footage
 
 # IDE
 .vscode/
