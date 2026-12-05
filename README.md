@@ -69,6 +69,7 @@ Documentation is strictly split between **human/developer docs** (`README.md`, `
 - [**Manual Testing Guide**](file:///e:/MAJOR_PROJECT/Project/docs/TESTING_GUIDE.md) — Physical webcam/RTSP verification protocols for discovery, 360° ReID, occlusion, and cross-camera handoffs.
 - [**System Architecture**](file:///e:/MAJOR_PROJECT/Project/docs/ARCHITECTURE.md) — Module layout, processing pipeline data flow, ReID design rationale, and multi-camera search architecture.
 - [**Migration & Performance Roadmap**](file:///e:/MAJOR_PROJECT/Project/docs/MIGRATION_PERFORMANCE.md) — Measured bottlenecks and verified guidance for future native C++/CUDA/Rust optimizations.
+- [**IEEE Research Paper Reference & Findings**](file:///e:/MAJOR_PROJECT/Project/docs/RESEARCH_README.md) — IEEE format selector, plagiarism/self-plagiarism audit, verified citations, and empirical findings for manuscript preparation.
 
 ### For AI Coding Agents
 - [**AGENTS.md**](file:///e:/MAJOR_PROJECT/Project/AGENTS.md) — Entry guide for AI agents (environment, rules, skills, and workflows).
