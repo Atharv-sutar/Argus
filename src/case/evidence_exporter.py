@@ -7,6 +7,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.case.manager import resolve_safe_case_dir, validate_case_id
 from src.case.types import Case
 from src.audit.logger import AuditLogger
 from src.playback.annotations import AnnotationStore
@@ -37,11 +38,15 @@ class EvidenceExporter:
         Package a case into a forensically sound ZIP archive.
         Returns the path to the ZIP archive.
         """
-        case_dir = self.cases_dir / case.case_id
+        safe_case_id = validate_case_id(case.case_id)
+        case_dir = resolve_safe_case_dir(self.cases_dir, safe_case_id)
         if not case_dir.exists():
             raise ValueError(f"Case directory {case_dir} does not exist")
-            
-        stage_dir = self.output_dir / f"stage_{case.case_id}"
+
+        out_root = self.output_dir.resolve()
+        stage_dir = (out_root / f"stage_{safe_case_id}").resolve()
+        if stage_dir.parent != out_root or not stage_dir.is_relative_to(out_root):
+            raise ValueError(f"Invalid staging path for case '{safe_case_id}'")
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
         stage_dir.mkdir(parents=True)
@@ -82,8 +87,8 @@ class EvidenceExporter:
             shutil.copytree(gallery_dir, stage_gallery)
             
         # 5. Include journey video
-        if include_video and (case_dir / f"journey_{case.case_id}.mp4").exists():
-            shutil.copy2(case_dir / f"journey_{case.case_id}.mp4", stage_dir / "journey_video.mp4")
+        if include_video and (case_dir / f"journey_{safe_case_id}.mp4").exists():
+            shutil.copy2(case_dir / f"journey_{safe_case_id}.mp4", stage_dir / "journey_video.mp4")
             
         # 6. Compute SHA-256 hashes of all source footage (if recorded)
         source_hashes = []
@@ -129,7 +134,9 @@ class EvidenceExporter:
             json.dump(manifest, f, indent=4)
             
         # 8. Create ZIP archive
-        zip_path = self.output_dir / f"EVIDENCE_{case.case_id}.zip"
+        zip_path = (out_root / f"EVIDENCE_{safe_case_id}.zip").resolve()
+        if zip_path.parent != out_root or not zip_path.is_relative_to(out_root):
+            raise ValueError(f"Invalid export path for case '{safe_case_id}'")
         if zip_path.exists():
             zip_path.unlink()
             

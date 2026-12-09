@@ -167,11 +167,20 @@ class IdentityManager:
             return ""
         try:
             import cv2
-            target_dir = Path(self.crops_dir) / identity_id
+            import re
+            crops_root = Path(self.crops_dir).resolve()
+            safe_identity = re.sub(r"[^A-Za-z0-9_.-]", "_", str(identity_id)).strip(".") or "target"
+            safe_entry = re.sub(r"[^A-Za-z0-9_.-]", "_", str(entry_id)).strip(".") or "entry"
+            target_dir = (crops_root / safe_identity).resolve()
+            if not target_dir.is_relative_to(crops_root):
+                raise ValueError(f"Unsafe crops target dir for identity '{identity_id}'")
             target_dir.mkdir(parents=True, exist_ok=True)
             ts_str = f"{int(timestamp_ms)}" if timestamp_ms > 0 else f"{int(time.time() * 1000)}"
-            filename = f"{entry_id}_{ts_str}.jpg"
-            filepath = str((target_dir / filename).resolve())
+            filename = f"{safe_entry}_{ts_str}.jpg"
+            target_file = (target_dir / filename).resolve()
+            if not target_file.is_relative_to(crops_root):
+                raise ValueError(f"Unsafe crops file path for entry '{entry_id}'")
+            filepath = str(target_file)
             cv2.imwrite(filepath, crop)
             return filepath
         except Exception as e:

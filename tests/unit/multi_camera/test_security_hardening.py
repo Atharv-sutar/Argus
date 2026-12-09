@@ -1,0 +1,377 @@
+"""Unit tests for security hardening across HTTP server, storage, and model loading."""
+
+from __future__ import annotations
+
+from io import BytesIO
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import numpy as np
+import pytest
+import torch
+
+from src.case.evidence_exporter import EvidenceExporter
+from src.case.manager import CaseManager, validate_case_id
+from src.core.multi_camera_types import CameraNodeConfig, SourceType
+from src.forensic.clip_recorder import ForensicClipRecorder
+from src.identity.manager import IdentityManager
+from src.multi_camera.camera_graph import CameraGraph
+from src.multi_camera.ui_server import MappingAPIHandler
+from src.recording.retention_manager import RetentionManager
+from src.recording.segment_index import SegmentIndex
+from src.recording.segment_writer import SegmentWriter
+from src.reid.backbones.osnet import _load_pretrained_weights, osnet_x0_25
+
+
+class _MockSocket:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.output = BytesIO()
+
+    def makefile(self, mode: str, bufsize: int = -1):
+        if "r" in mode:
+            return BytesIO(self.data)
+        return self.output
+
+    def sendall(self, data: bytes) -> None:
+        self.output.write(data)
+
+    def send(self, data: bytes) -> int:
+        self.output.write(data)
+        return len(data)
+
+
+def _dispatch_raw_http(
+    raw_request: bytes,
+    client_addr: tuple[str, int] = ("127.0.0.1", 50000),
+) -> bytes:
+    sock = _MockSocket(raw_request)
+    MappingAPIHandler(sock, client_addr, None)
+    return sock.output.getvalue()
+
+
+def _http_request(
+    method: str,
+    target: str,
+    headers: dict[str, str] | None = None,
+    body: bytes = b"",
+    client_addr: tuple[str, int] = ("127.0.0.1", 50000),
+) -> bytes:
+    hdrs = {"Host": "127.0.0.1"}
+    if headers:
+        hdrs.update(headers)
+    if body and "Content-Length" not in hdrs:
+        hdrs["Content-Length"] = str(len(body))
+    lines = [f"{method} {target} HTTP/1.1"]
+    for k, v in hdrs.items():
+        lines.append(f"{k}: {v}")
+    raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
+    return _dispatch_raw_http(raw, client_addr=client_addr)
+
+
+@pytest.fixture
+def isolated_handler_state(tmp_path):
+    saved = (
+        MappingAPIHandler.graph_file,
+        MappingAPIHandler.runtime_pipeline,
+        MappingAPIHandler.annotation_store,
+        MappingAPIHandler.default_annotation_db_path,
+        MappingAPIHandler.default_identity_db_path,
+        MappingAPIHandler.case_manager,
+        getattr(MappingAPIHandler, "audit_logger", None),
+        dict(MappingAPIHandler.export_status),
+    )
+    MappingAPIHandler.graph_file = tmp_path / "camera_graph.json"
+    MappingAPIHandler.runtime_pipeline = None
+    MappingAPIHandler.annotation_store = None
+    MappingAPIHandler.case_manager = CaseManager(str(tmp_path / "cases"))
+    MappingAPIHandler.audit_logger = None
+    MappingAPIHandler.export_status = {}
+    try:
+        yield tmp_path
+    finally:
+        (
+            MappingAPIHandler.graph_file,
+            MappingAPIHandler.runtime_pipeline,
+            MappingAPIHandler.annotation_store,
+            MappingAPIHandler.default_annotation_db_path,
+            MappingAPIHandler.default_identity_db_path,
+            MappingAPIHandler.case_manager,
+            MappingAPIHandler.audit_logger,
+            MappingAPIHandler.export_status,
+        ) = saved
+
+
+def test_static_path_traversal_blocked(isolated_handler_state):
+    for bad_path in (
+        "/../../configs/default.yaml",
+        "/%2e%2e/%2e%2e/configs/default.yaml",
+        "/..\\..\\configs\\default.yaml",
+    ):
+        resp = _http_request("GET", bad_path)
+        assert b"403 Forbidden" in resp
+
+    ok_resp = _http_request("GET", "/js/api.js")
+    assert b"200 OK" in ok_resp
+    assert b"X-Content-Type-Options: nosniff" in ok_resp
+    assert b"X-Frame-Options: DENY" in ok_resp
+
+
+def test_forensic_download_confined_to_export_roots(isolated_handler_state, tmp_path):
+    outside_file = tmp_path / "secret.txt"
+    outside_file.write_text("sensitive", encoding="utf-8")
+
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    valid_clip = export_dir / "forensic_clip_test.mp4"
+    valid_clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    non_video_export = export_dir / "notes.txt"
+    non_video_export.write_text("not a video", encoding="utf-8")
+
+    MappingAPIHandler.runtime_pipeline = SimpleNamespace(
+        config=SimpleNamespace(forensic=SimpleNamespace(export_dir=str(export_dir)))
+    )
+
+    resp_outside = _http_request("GET", f"/api/forensic/download?path={outside_file}")
+    assert resp_outside.startswith(b"HTTP/1.0 403 ")
+
+    resp_txt = _http_request("GET", f"/api/forensic/download?path={non_video_export}")
+    assert resp_txt.startswith(b"HTTP/1.0 403 ")
+
+    resp_valid = _http_request("GET", f"/api/forensic/download?path={valid_clip}")
+    assert b"200 OK" in resp_valid
+    assert b"ftypmp42" in resp_valid
+
+
+def test_case_id_validation_blocks_traversal(tmp_path):
+    cm = CaseManager(str(tmp_path / "cases"))
+    exporter = EvidenceExporter(str(tmp_path / "cases"), str(tmp_path / "exports"))
+    sentinel = tmp_path / "do_not_delete"
+    sentinel.mkdir()
+    (sentinel / "keep.txt").write_text("keep", encoding="utf-8")
+
+    for bad_id in ("..", ".", "../do_not_delete", "a/b", "a\\b", "C:evil", "", "bad\x00id"):
+        with pytest.raises(ValueError):
+            validate_case_id(bad_id)
+        with pytest.raises(ValueError):
+            cm.create_case(bad_id, mode="live")
+        with pytest.raises(ValueError):
+            cm.delete_case(bad_id)
+
+    assert (sentinel / "keep.txt").is_file()
+
+    valid_case = cm.create_case("CASE-2026_01", mode="live")
+    zip_path = Path(exporter.export(valid_case))
+    assert zip_path.is_file()
+    assert zip_path.resolve().is_relative_to((tmp_path / "exports").resolve())
+
+
+def test_case_endpoints_reject_traversal_case_ids(isolated_handler_state):
+    bad_post = _http_request(
+        "POST",
+        "/api/cases",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"case_id": "../escape"}).encode("utf-8"),
+    )
+    assert b"400 Bad Request" in bad_post
+
+    bad_del = _http_request("DELETE", "/api/cases/..")
+    assert b"400 Bad Request" in bad_del
+
+
+def test_cors_csrf_host_and_auth_enforcement(isolated_handler_state, monkeypatch):
+    # 1. Cross-origin GET must not receive wildcard CORS
+    cross_get = _http_request("GET", "/api/status", headers={"Origin": "https://evil.example"})
+    assert b"200 OK" in cross_get
+    assert b"Access-Control-Allow-Origin: *" not in cross_get
+    assert b"Access-Control-Allow-Origin: https://evil.example" not in cross_get
+
+    # Same-origin local GET receives reflected local origin
+    local_get = _http_request("GET", "/api/status", headers={"Origin": "http://127.0.0.1"})
+    assert b"Access-Control-Allow-Origin: http://127.0.0.1" in local_get
+
+    # 2. Cross-site POSTs blocked via Origin, Sec-Fetch-Site, Referer, or Host
+    for hdrs in (
+        {"Origin": "https://evil.example"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Referer": "https://evil.example/attack.html"},
+        {"Host": "evil.attacker.com:8765"},
+    ):
+        resp = _http_request("POST", "/api/target/clear", headers=hdrs, body=b"{}")
+        assert resp.startswith(b"HTTP/1.0 403 ")
+
+    # 3. Remote client without valid token rejected even on GET
+    remote_get = _http_request("GET", "/api/status", client_addr=("10.0.0.99", 55555))
+    assert remote_get.startswith(b"HTTP/1.0 403 ")
+
+    # 4. Remote client with valid ARGUS_ADMIN_TOKEN authorized
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "secret-token-value")
+    authed_get = _http_request(
+        "GET",
+        "/api/status",
+        headers={"Authorization": "Bearer secret-token-value"},
+        client_addr=("10.0.0.99", 55555),
+    )
+    assert b"200 OK" in authed_get
+
+
+def test_request_body_bounds_and_url_scheme_filtering(isolated_handler_state):
+    bad_len = _http_request(
+        "POST",
+        "/api/target/clear",
+        headers={"Content-Length": "-5"},
+    )
+    assert b"400 Bad Request" in bad_len
+
+    huge_len = _http_request(
+        "POST",
+        "/api/target/clear",
+        headers={"Content-Length": str(50 * 1024 * 1024)},
+    )
+    assert b"413 Request Entity Too Large" in huge_len
+
+    non_dict = _http_request(
+        "POST",
+        "/api/target/clear",
+        headers={"Content-Type": "application/json"},
+        body=b"[1, 2, 3]",
+    )
+    assert b"400 Bad Request" in non_dict
+
+    bad_url_graph = {
+        "cameras": [
+            {
+                "camera_id": "cam_0",
+                "name": "Evil URL",
+                "source": "file:///etc/passwd",
+                "source_type": "rtsp",
+                "enabled": True,
+            }
+        ],
+        "edges": [],
+    }
+    resp_graph = _http_request(
+        "POST",
+        "/api/graph",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps(bad_url_graph).encode("utf-8"),
+    )
+    assert b"400 Bad Request" in resp_graph
+
+    metadata_url_graph = {
+        "cameras": [
+            {
+                "camera_id": "cam_0",
+                "name": "Metadata SSRF",
+                "source": "http://169.254.169.254/latest/meta-data/",
+                "source_type": "rtsp",
+                "enabled": True,
+            }
+        ],
+        "edges": [],
+    }
+    resp_meta = _http_request(
+        "POST",
+        "/api/graph",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps(metadata_url_graph).encode("utf-8"),
+    )
+    assert b"400 Bad Request" in resp_meta
+
+
+def test_discover_range_clamped(isolated_handler_state, monkeypatch):
+    captured = {}
+
+    def _fake_probe(start_index=0, end_index=4, pipeline=None, **kwargs):
+        captured["start"] = start_index
+        captured["end"] = end_index
+        return []
+
+    monkeypatch.setattr("src.multi_camera.ui_server.probe_local_webcams", _fake_probe)
+    resp = _http_request("GET", "/api/cameras/discover?start=0&end=99999")
+    assert b"200 OK" in resp
+    assert captured["start"] == 0
+    assert captured["end"] <= 20
+
+
+def test_camera_id_and_storage_path_confinement(tmp_path):
+    g = CameraGraph()
+    g.add_node(CameraNodeConfig(camera_id="../evil", name="Bad", source="synthetic", source_type=SourceType.SYNTHETIC))
+    errors = g.validate()
+    assert any("Invalid camera_id" in e for e in errors)
+
+    writer = SegmentWriter(camera_id="../escape", output_dir=str(tmp_path / "rec"))
+    with pytest.raises(ValueError):
+        writer._get_segment_path(__import__("datetime").datetime.now(), "12345678")
+
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"keep")
+    idx = SegmentIndex(db_path=str(rec_dir / "seg.db"))
+    rm = RetentionManager(segment_index=idx, output_dir=str(rec_dir))
+    assert rm._delete_segment_file_and_record({"segment_id": "s1", "file_path": str(outside)}) is True
+    assert outside.is_file()
+
+    im = IdentityManager(reid_extractor=None, crops_dir=str(tmp_path / "crops"))
+    crop = np.full((64, 32, 3), 120, dtype=np.uint8)
+    saved_path = Path(im._save_crop_to_disk(crop, identity_id="../../escape", entry_id="../e1", timestamp_ms=100.0))
+    assert saved_path.is_file()
+    assert saved_path.resolve().is_relative_to((tmp_path / "crops").resolve())
+
+
+def test_forensic_spill_uses_unique_temp_files(monkeypatch):
+    rec = ForensicClipRecorder(target_fps=10.0, resolution=(64, 64), max_memory_frames=2)
+    rec.start_recording(1, "cam_0")
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    rec.feed_frame(frame, "cam_0", 0.0, "TRACKING")
+    rec.feed_frame(frame, "cam_0", 200.0, "TRACKING")
+    if rec._spill_path:
+        assert "argus_forensic_spill_" in Path(rec._spill_path).name
+        assert Path(rec._spill_path).name != f"argus_forensic_spill_{int(__import__('time').time())}.avi"
+    rec.discard()
+
+
+_CANARY_INVOKED = False
+
+
+def _canary_fn():
+    global _CANARY_INVOKED
+    _CANARY_INVOKED = True
+    return {}
+
+
+class _UnsafePicklePayload:
+    def __reduce__(self):
+        return (_canary_fn, ())
+
+
+def test_osnet_rejects_unsafe_pickle_checkpoint(tmp_path, monkeypatch):
+    global _CANARY_INVOKED
+    _CANARY_INVOKED = False
+    monkeypatch.setattr(torch.hub, "get_dir", lambda: str(tmp_path))
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    bad_ckpt = ckpt_dir / "osnet_x0_25_msmt17.pt"
+    torch.save({"bad": _UnsafePicklePayload()}, bad_ckpt)
+
+    monkeypatch.setattr("src.reid.backbones.osnet.OSNET_URLS", {})
+    model = osnet_x0_25(pretrained=False)
+    report = _load_pretrained_weights(model, "osnet_x0_25_msmt17", require_pretrained=False)
+    assert _CANARY_INVOKED is False
+    assert report["ok"] is False
+    assert report["loaded"] == 0
+
+
+def test_frontend_xss_sanitization_present():
+    static_dir = Path("src/multi_camera/static/js")
+    api_js = (static_dir / "api.js").read_text(encoding="utf-8")
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+    camera_js = (static_dir / "camera.js").read_text(encoding="utf-8")
+
+    assert "escapeHtml(" in api_js
+    assert "window.appInstance" not in app_js
+    assert 'onclick="window.app.toggleCameraState' not in app_js
+    assert "API.escapeHtml(" in app_js
+    assert "API.escapeHtml(" in camera_js

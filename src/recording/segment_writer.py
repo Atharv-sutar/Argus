@@ -109,12 +109,25 @@ class SegmentWriter:
 
     def _get_segment_path(self, now: datetime, seg_id: str) -> Path:
         """Generates hierarchical directory tree: recordings/<cam_id>/YYYY-MM-DD/HH/<cam_id>_...mp4"""
+        cid = self.camera_id
+        if (
+            not isinstance(cid, str)
+            or not cid
+            or cid in (".", "..")
+            or ".." in cid
+            or any(ch in cid for ch in ("/", "\\", ":", "\x00"))
+        ):
+            raise ValueError(f"Invalid camera_id '{cid}' for segment path")
+
+        base_dir = self.output_dir.resolve()
         date_dir = now.strftime("%Y-%m-%d")
         hour_dir = now.strftime("%H")
-        dest_dir = self.output_dir / self.camera_id / date_dir / hour_dir
+        dest_dir = (base_dir / cid / date_dir / hour_dir).resolve()
+        if not dest_dir.is_relative_to(base_dir):
+            raise ValueError(f"Segment directory '{dest_dir}' escapes output_dir '{base_dir}'")
         dest_dir.mkdir(parents=True, exist_ok=True)
 
-        filename = f"{self.camera_id}_{now.strftime('%Y%m%d_%H%M%S')}_{seg_id[:8]}.mp4"
+        filename = f"{cid}_{now.strftime('%Y%m%d_%H%M%S')}_{seg_id[:8]}.mp4"
         return dest_dir / filename
 
     def _open_new_segment(self, first_timestamp_ms: float) -> bool:

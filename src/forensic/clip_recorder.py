@@ -418,9 +418,13 @@ class ForensicClipRecorder:
     def _spill_to_disk(self) -> None:
         """Flush oldest frames from memory to a temporary video file."""
         if self._spill_writer is None:
-            self._spill_path = os.path.join(
-                tempfile.gettempdir(), f"argus_forensic_spill_{int(time.time())}.avi"
+            tmp_file = tempfile.NamedTemporaryFile(
+                prefix="argus_forensic_spill_",
+                suffix=".avi",
+                delete=False,
             )
+            self._spill_path = tmp_file.name
+            tmp_file.close()
             fourcc = cv2.VideoWriter_fourcc(*"MJPG")
             self._spill_writer = cv2.VideoWriter(
                 self._spill_path, fourcc, self._target_fps, self._resolution
@@ -428,6 +432,11 @@ class ForensicClipRecorder:
             if not self._spill_writer.isOpened():
                 logger.error("[FORENSIC] Failed to create spill file")
                 self._spill_writer = None
+                try:
+                    os.remove(self._spill_path)
+                except OSError:
+                    pass
+                self._spill_path = None
                 return
 
         # Write half the buffer to disk, keep the recent half in memory

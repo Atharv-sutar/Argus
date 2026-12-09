@@ -10,10 +10,12 @@ UNUSED ROUTES (retained as operational/diagnostic REST APIs; no active web UI ca
 from __future__ import annotations
 
 import concurrent.futures
+import hmac
 import json
 import logging
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -40,7 +42,7 @@ from src.core.multi_camera_types import (
 from src.multi_camera.camera_graph import CameraGraph
 from src.camera.directory_loader import auto_load_video_directory
 from src.playback.annotations import Annotation, AnnotationStore
-from src.case.manager import CaseManager
+from src.case.manager import CaseManager, resolve_safe_case_dir, validate_case_id
 from src.audit.logger import AuditLogger, AuditEventType
 from src.case.evidence_exporter import EvidenceExporter
 import uuid
@@ -49,6 +51,34 @@ from datetime import datetime, timezone
 logger = logging.getLogger("argus.ui_server")
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+_MAX_JSON_BODY_BYTES = 10 * 1024 * 1024  # 10 MB
+_MAX_DISCOVER_RANGE = 20
+_MAX_DISCOVER_INDEX = 64
+_MAX_QUERY_LIMIT = 1000
+_ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_ALLOWED_FORENSIC_VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".webm"}
+_METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "metadata"}
+
+
+def _sanitize_header_filename(name: str, fallback: str = "download") -> str:
+    """Sanitize a filename for safe inclusion in Content-Disposition headers."""
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", str(name)).lstrip(".")
+    return clean or fallback
+
+
+def _is_safe_network_stream_url(url: str) -> bool:
+    """Allow only http(s)/rtsp URLs and block cloud metadata endpoints."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https", "rtsp"):
+        return False
+    host = (parsed.hostname or "").lower().strip()
+    if not host or host in _METADATA_HOSTS:
+        return False
+    return True
 
 _SHUTDOWN_EVENT = threading.Event()
 
@@ -295,16 +325,136 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
         # Route standard HTTP access logs to debug file log
         logger.debug(f"[HTTP ACCESS] {self.address_string()} - {format % args}")
 
-    def _is_authorized(self) -> bool:
-        """Fix P-12: Enforce authorization for administrative endpoints."""
-        if self.client_address[0] in ("127.0.0.1", "::1", "localhost"):
-            return True
+    def _get_server_port(self) -> Optional[int]:
+        return getattr(self.server, "server_port", None) if self.server is not None else None
+
+    def _has_valid_bearer_token(self) -> bool:
         expected_token = os.environ.get("ARGUS_ADMIN_TOKEN")
-        if expected_token:
-            auth_header = self.headers.get("Authorization")
-            if auth_header == f"Bearer {expected_token}":
-                return True
-        return False
+        if not expected_token:
+            return False
+        auth_header = self.headers.get("Authorization") or ""
+        return hmac.compare_digest(auth_header, f"Bearer {expected_token}")
+
+    def _is_valid_local_host_and_port(self, raw_host: str) -> bool:
+        """Validate Host header against loopback hosts (blocks DNS rebinding)."""
+        if not raw_host:
+            return False
+        try:
+            parsed = urllib.parse.urlparse(f"http://{raw_host.strip()}")
+        except Exception:
+            return False
+        hostname = (parsed.hostname or "").lower()
+        if hostname not in _ALLOWED_LOCAL_HOSTS:
+            return False
+        server_port = self._get_server_port()
+        if parsed.port is not None and server_port is not None and parsed.port != server_port:
+            return False
+        return True
+
+    def _is_allowed_local_origin(self, origin_or_url: str) -> bool:
+        """Validate Origin or Referer URL belongs to the local UI origin."""
+        if not origin_or_url or origin_or_url.strip().lower() == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlparse(origin_or_url.strip())
+        except Exception:
+            return False
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False
+        hostname = (parsed.hostname or "").lower()
+        if hostname not in _ALLOWED_LOCAL_HOSTS:
+            return False
+        server_port = self._get_server_port()
+        if parsed.port is not None and server_port is not None and parsed.port != server_port:
+            return False
+        return True
+
+    def _get_allowed_cors_origin(self) -> Optional[str]:
+        origin = self.headers.get("Origin")
+        if origin and self._is_allowed_local_origin(origin):
+            return origin.strip()
+        return None
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+
+    def _send_cors_headers(self, methods: str = "GET, POST, PUT, DELETE, OPTIONS") -> None:
+        allowed_origin = self._get_allowed_cors_origin()
+        if allowed_origin:
+            self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", methods)
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+    def _is_authorized(self, check_csrf: bool = False) -> bool:
+        """Enforce loopback/token authorization, Host validation, and browser CSRF checks."""
+        token_valid = self._has_valid_bearer_token()
+        is_local_client = self.client_address[0] in ("127.0.0.1", "::1", "localhost")
+        if not is_local_client and not token_valid:
+            return False
+
+        host_header = self.headers.get("Host")
+        if not token_valid:
+            if host_header is not None and not self._is_valid_local_host_and_port(host_header):
+                return False
+            if host_header is None and self.request_version != "HTTP/1.0":
+                return False
+
+        if check_csrf and not token_valid:
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                return False
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                if not self._is_allowed_local_origin(origin):
+                    return False
+            else:
+                referer = self.headers.get("Referer")
+                if referer is not None and not self._is_allowed_local_origin(referer):
+                    return False
+
+        return True
+
+    def _read_json_body(self) -> Optional[Dict[str, Any]]:
+        """Safely read and parse a bounded JSON object body. Sends error and returns None on failure."""
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(raw_len)
+        except (ValueError, TypeError):
+            self._send_json({"success": False, "error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+            return None
+
+        if content_length < 0:
+            self._send_json({"success": False, "error": "Negative Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+            return None
+        if content_length > _MAX_JSON_BODY_BYTES:
+            self._send_json({"success": False, "error": "Request body too large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return None
+
+        body = self.rfile.read(content_length) if content_length > 0 else b""
+        if not body:
+            return {}
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            self._send_json({"success": False, "error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+            return None
+        if not isinstance(payload, dict):
+            self._send_json({"success": False, "error": "JSON payload must be an object"}, status=HTTPStatus.BAD_REQUEST)
+            return None
+        return payload
+
+    def _get_allowed_forensic_roots(self) -> List[Path]:
+        roots = [Path("exports").resolve()]
+        if self.runtime_pipeline is not None:
+            export_dir = getattr(getattr(getattr(self.runtime_pipeline, "config", None), "forensic", None), "export_dir", None)
+            if export_dir:
+                roots.append(Path(export_dir).resolve())
+        if self.case_manager is not None and getattr(self.case_manager, "cases_dir", None):
+            roots.append(Path(self.case_manager.cases_dir).resolve())
+        return roots
 
     def _build_pending_handoff_payload(self) -> Optional[Dict[str, Any]]:
         if self.runtime_pipeline is None:
@@ -323,40 +473,59 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self._send_security_headers()
+        self._send_cors_headers("GET, POST, PUT, DELETE, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
 
     def _send_file(self, file_path: Path) -> None:
-        if not file_path.is_file():
+        static_root = STATIC_DIR.resolve()
+        try:
+            resolved = file_path.resolve()
+        except Exception:
+            self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
+            return
+
+        if not resolved.is_relative_to(static_root):
+            logger.warning(f"[SECURITY] Blocked static path traversal attempt: {file_path}")
+            self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
+            return
+
+        if not resolved.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "File not found")
             return
 
-        mime_type, _ = mimetypes.guess_type(str(file_path))
+        mime_type, _ = mimetypes.guess_type(str(resolved))
         mime_type = mime_type or "application/octet-stream"
 
         try:
-            with open(file_path, "rb") as f:
+            with open(resolved, "rb") as f:
                 content = f.read()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", mime_type)
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-cache")
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(content)
         except Exception as e:
-            self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
+            logger.error(f"[HTTP] Failed to read static file '{resolved}': {e}")
+            self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal server error")
 
     def do_OPTIONS(self) -> None:
+        if not self._is_authorized(check_csrf=False):
+            self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized")
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self._send_security_headers()
+        self._send_cors_headers("GET, POST, PUT, DELETE, OPTIONS")
         self.end_headers()
 
     def do_GET(self) -> None:
+        if not self._is_authorized(check_csrf=False):
+            logger.warning(f"[SECURITY] Unauthorized GET request to {self.path} from {self.address_string()}")
+            self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized")
+            return
         try:
             parsed_url = urllib.parse.urlparse(self.path)
             path = parsed_url.path
@@ -365,8 +534,9 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             # --- REST Endpoints ---
             if path == "/api/cameras/discover":
                 try:
-                    start_idx = max(0, int(query.get("start", ["0"])[0]))
+                    start_idx = max(0, min(_MAX_DISCOVER_INDEX, int(query.get("start", ["0"])[0])))
                     end_idx = max(start_idx + 1, int(query.get("end", ["4"])[0]))
+                    end_idx = min(end_idx, start_idx + _MAX_DISCOVER_RANGE, _MAX_DISCOVER_INDEX + 1)
                 except (ValueError, TypeError):
                     start_idx = 0
                     end_idx = 4
@@ -448,7 +618,8 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     self.send_header("Cache-Control", "no-cache, private, no-store, must-revalidate")
                     self.send_header("Pragma", "no-cache")
                     self.send_header("Expires", "0")
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self._send_security_headers()
+                    self._send_cors_headers("GET, OPTIONS")
                     self.end_headers()
 
                     try:
@@ -555,7 +726,8 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                         self.send_header("Content-Type", "image/jpeg")
                         self.send_header("Content-Length", str(len(frame_bytes)))
                         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self._send_security_headers()
+                        self._send_cors_headers("GET, OPTIONS")
                         self.end_headers()
                         self.wfile.write(frame_bytes)
                     else:
@@ -662,9 +834,13 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             elif path == "/api/recording/segments":
                 if self.runtime_pipeline is not None and getattr(self.runtime_pipeline, "recording_manager", None):
                     camera_id = query.get("camera_id", [None])[0]
-                    start_ms = float(query.get("start_ms", [0.0])[0]) if "start_ms" in query else None
-                    end_ms = float(query.get("end_ms", [0.0])[0]) if "end_ms" in query else None
-                    limit = int(query.get("limit", [50])[0])
+                    try:
+                        start_ms = float(query.get("start_ms", [0.0])[0]) if "start_ms" in query else None
+                        end_ms = float(query.get("end_ms", [0.0])[0]) if "end_ms" in query else None
+                        limit = max(1, min(_MAX_QUERY_LIMIT, int(query.get("limit", [50])[0])))
+                    except (ValueError, TypeError):
+                        self._send_json({"success": False, "error": "Invalid query parameter"}, status=HTTPStatus.BAD_REQUEST)
+                        return
                     segments = self.runtime_pipeline.recording_manager.index.query_segments(
                         camera_id=camera_id,
                         start_time_ms=start_ms,
@@ -684,24 +860,41 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 return
 
             elif path.startswith("/api/cases/") and path.endswith("/export/status"):
-                case_id = path.split("/")[3]
+                raw_case_id = urllib.parse.unquote(path.split("/")[3])
+                try:
+                    case_id = validate_case_id(raw_case_id)
+                except ValueError as e:
+                    self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.BAD_REQUEST)
+                    return
                 status = self.export_status.get(case_id, {"status": "none"})
                 self._send_json(status)
                 return
 
             elif path.startswith("/api/cases/") and path.endswith("/export/download"):
-                case_id = path.split("/")[3]
+                raw_case_id = urllib.parse.unquote(path.split("/")[3])
+                try:
+                    case_id = validate_case_id(raw_case_id)
+                except ValueError as e:
+                    self.send_error(HTTPStatus.BAD_REQUEST, str(e))
+                    return
                 status = self.export_status.get(case_id, {})
                 if status.get("status") == "completed" and status.get("zip_path"):
-                    zip_path = status["zip_path"]
-                    if os.path.exists(zip_path):
+                    exports_root = Path("exports").resolve()
+                    zip_path = Path(status["zip_path"]).resolve()
+                    if zip_path.is_relative_to(exports_root) and zip_path.is_file():
+                        safe_fname = _sanitize_header_filename(f"EVIDENCE_{case_id}.zip", "evidence.zip")
                         self.send_response(200)
                         self.send_header('Content-Type', 'application/zip')
-                        self.send_header('Content-Disposition', f'attachment; filename="EVIDENCE_{case_id}.zip"')
-                        self.send_header('Content-Length', str(os.path.getsize(zip_path)))
+                        self.send_header('Content-Disposition', f'attachment; filename="{safe_fname}"')
+                        self.send_header('Content-Length', str(zip_path.stat().st_size))
+                        self._send_security_headers()
                         self.end_headers()
                         with open(zip_path, 'rb') as f:
-                            self.wfile.write(f.read())
+                            while True:
+                                chunk = f.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
                         return
                 self.send_error(404, "Export not found or not ready")
                 return
@@ -716,8 +909,12 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
 
             elif path == "/api/audit/log":
                 if hasattr(self, 'audit_logger') and self.audit_logger:
-                    limit = int(query.get("limit", ["100"])[0])
-                    offset = int(query.get("offset", ["0"])[0])
+                    try:
+                        limit = max(1, min(_MAX_QUERY_LIMIT, int(query.get("limit", ["100"])[0])))
+                        offset = max(0, int(query.get("offset", ["0"])[0]))
+                    except (ValueError, TypeError):
+                        self._send_json({"success": False, "error": "Invalid pagination parameter"}, status=HTTPStatus.BAD_REQUEST)
+                        return
                     logs = self.audit_logger.get_logs(limit=limit, offset=offset)
                     self._send_json({"success": True, "logs": logs})
                 else:
@@ -776,7 +973,8 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self._send_security_headers()
+                self._send_cors_headers("GET, OPTIONS")
                 self.end_headers()
                 
                 try:
@@ -848,20 +1046,43 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
 
             elif path == "/api/forensic/download":
                 file_path_str = query.get("path", [""])[0]
-                if not file_path_str:
-                    self.send_error(HTTPStatus.BAD_REQUEST, "Missing 'path' query parameter")
+                if not file_path_str or "\x00" in file_path_str:
+                    self.send_error(HTTPStatus.BAD_REQUEST, "Missing or invalid 'path' query parameter")
                     return
-                download_path = Path(file_path_str)
+                try:
+                    download_path = Path(file_path_str).resolve()
+                except Exception:
+                    self.send_error(HTTPStatus.BAD_REQUEST, "Invalid 'path' query parameter")
+                    return
+
+                allowed_roots = self._get_allowed_forensic_roots()
+                recorded_export = self.export_status.get("forensic_export", {}).get("path")
+                matches_recorded = False
+                if recorded_export:
+                    try:
+                        matches_recorded = download_path == Path(recorded_export).resolve()
+                    except Exception:
+                        matches_recorded = False
+
+                in_allowed_root = any(download_path.is_relative_to(r) for r in allowed_roots)
+                is_allowed_ext = download_path.suffix.lower() in _ALLOWED_FORENSIC_VIDEO_EXTS
+                if not ((in_allowed_root or matches_recorded) and is_allowed_ext):
+                    logger.warning(f"[SECURITY] Blocked forensic download outside allowed export roots: {file_path_str}")
+                    self.send_error(HTTPStatus.FORBIDDEN, "Access denied")
+                    return
+
                 if not download_path.is_file():
                     self.send_error(HTTPStatus.NOT_FOUND, "Forensic clip file not found")
                     return
                 try:
                     file_size = download_path.stat().st_size
+                    safe_name = _sanitize_header_filename(download_path.name, "forensic_clip.mp4")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "video/mp4")
                     self.send_header("Content-Length", str(file_size))
-                    self.send_header("Content-Disposition", f'attachment; filename="{download_path.name}"')
+                    self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
                     self.send_header("Cache-Control", "no-cache")
+                    self._send_security_headers()
                     self.end_headers()
                     with open(download_path, "rb") as f:
                         while True:
@@ -874,78 +1095,88 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 return
 
             # --- Static File Serving ---
-            if path == "/" or path == "":
+            unquoted_path = urllib.parse.unquote(path)
+            if "\x00" in unquoted_path or "\\" in unquoted_path:
+                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
+                return
+            if unquoted_path == "/" or unquoted_path == "":
                 file_path = STATIC_DIR / "index.html"
             else:
-                rel_path = path.lstrip("/")
+                rel_path = unquoted_path.lstrip("/")
                 file_path = STATIC_DIR / rel_path
 
             self._send_file(file_path)
         except Exception as err:
             logger.exception(f"[HTTP GET ERROR] {err}")
             try:
-                self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(err))
+                self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal server error")
             except Exception:
                 pass
             return
 
 
     def do_PUT(self) -> None:
-        if not self._is_authorized():
+        if not self._is_authorized(check_csrf=True):
             self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized")
             return
-        parsed_url = urllib.parse.urlparse(self.path)
-        path = parsed_url.path
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length)
-        payload = json.loads(body.decode("utf-8")) if body else {}
+        try:
+            parsed_url = urllib.parse.urlparse(self.path)
+            path = parsed_url.path
+            payload = self._read_json_body()
+            if payload is None:
+                return
 
-        if path.startswith("/api/cases/"):
-            case_id = path.split("/")[-1]
-            if self.case_manager:
-                self.case_manager.delete_case(case_id)
-                self._send_json({"success": True})
-            return
-            
-        elif path.startswith("/api/annotations/"):
-            anno_id = path.split("/")[-1]
-            if self.annotation_store:
-                ok = self.annotation_store.update(anno_id, payload.get("text", ""), payload.get("annotation_type"))
-                self._send_json({"success": ok})
-            else:
-                self._send_json({"success": False}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-            return
-        self.send_error(HTTPStatus.NOT_FOUND)
+            if path.startswith("/api/annotations/"):
+                anno_id = urllib.parse.unquote(path.split("/")[-1])
+                if self.annotation_store:
+                    ok = self.annotation_store.update(anno_id, str(payload.get("text", "")), payload.get("annotation_type"))
+                    self._send_json({"success": ok})
+                else:
+                    self._send_json({"success": False}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+        except Exception as err:
+            logger.exception(f"[HTTP PUT ERROR] {err}")
+            self._send_json({"success": False, "error": "Internal server error"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_DELETE(self) -> None:
-        if not self._is_authorized():
+        if not self._is_authorized(check_csrf=True):
             self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized")
             return
-        parsed_url = urllib.parse.urlparse(self.path)
-        path = parsed_url.path
-        if path.startswith("/api/cases/"):
-            case_id = path.split("/")[-1]
-            if self.case_manager:
-                self.case_manager.delete_case(case_id)
-                self._send_json({"success": True})
-            return
-            
-        elif path.startswith("/api/annotations/"):
-            anno_id = path.split("/")[-1]
-            if self.annotation_store:
-                ok = self.annotation_store.remove(anno_id)
-                self._send_json({"success": ok})
-            else:
-                self._send_json({"success": False}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-            return
-        self.send_error(HTTPStatus.NOT_FOUND)
+        try:
+            parsed_url = urllib.parse.urlparse(self.path)
+            path = parsed_url.path
+            if path.startswith("/api/cases/"):
+                raw_case_id = urllib.parse.unquote(path.split("/")[-1])
+                try:
+                    case_id = validate_case_id(raw_case_id)
+                except ValueError as e:
+                    self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if self.case_manager:
+                    self.case_manager.delete_case(case_id)
+                    self._send_json({"success": True})
+                return
+
+            elif path.startswith("/api/annotations/"):
+                anno_id = urllib.parse.unquote(path.split("/")[-1])
+                if self.annotation_store:
+                    ok = self.annotation_store.remove(anno_id)
+                    self._send_json({"success": ok})
+                else:
+                    self._send_json({"success": False}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+        except Exception as err:
+            logger.exception(f"[HTTP DELETE ERROR] {err}")
+            self._send_json({"success": False, "error": "Internal server error"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _audit(self, event_type: AuditEventType, details: str):
         if hasattr(self, 'audit_logger') and self.audit_logger:
             self.audit_logger.log(event_type=event_type, detail={"message": details, "user_id": "operator"})
 
     def do_POST(self) -> None:
-        if not self._is_authorized():
+        if not self._is_authorized(check_csrf=True):
             logger.warning(f"[SECURITY] Unauthorized POST request to {self.path} from {self.address_string()}")
             self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized administrative access")
             return
@@ -953,14 +1184,10 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length)
-
-        try:
-            payload = json.loads(body.decode("utf-8")) if body else {}
-        except Exception as e:
-            logger.warning(f"[HTTP POST] Could not parse JSON body from {self.address_string()}: {e}")
-            payload = {}
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        content_length = int(self.headers.get("Content-Length", 0) or 0)
 
         if path == "/api/settings/reid":
             model_name = payload.get("model_name")
@@ -1052,6 +1279,9 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
 
                 graph = CameraGraph.from_dict(payload)
                 errors = graph.validate()
+                for cam_node in graph._nodes.values():
+                    if isinstance(cam_node.source, str) and "://" in cam_node.source and not _is_safe_network_stream_url(cam_node.source):
+                        errors.append(f"Disallowed URL scheme or host for camera '{cam_node.camera_id}'")
                 if errors:
                     logger.warning(f"[TOPOLOGY] Graph validation failed: {errors}")
                     self._send_json({"success": False, "errors": errors}, status=HTTPStatus.BAD_REQUEST)
@@ -1070,7 +1300,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": True, "message": "Graph saved and live pipeline updated successfully"})
             except Exception as e:
                 logger.exception(f"[TOPOLOGY] Exception during graph save: {e}")
-                self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                self._send_json({"success": False, "error": "Failed to save graph"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif path == "/api/graph/validate":
@@ -1156,10 +1386,11 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
         elif path == "/api/cases":
             if self.case_manager:
                 try:
-                    case_id = payload.get("case_id")
-                    if not case_id:
+                    raw_case_id = payload.get("case_id")
+                    if not raw_case_id:
                         self._send_json({"success": False, "error": "case_id required"}, status=HTTPStatus.BAD_REQUEST)
                         return
+                    case_id = validate_case_id(str(raw_case_id))
                     case = self.case_manager.create_case(
                         case_id=case_id,
                         mode=payload.get("mode", "live"),
@@ -1173,8 +1404,9 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
 
         elif path.startswith("/api/cases/") and path.endswith("/open"):
             if self.case_manager:
-                case_id = path.split("/")[-2]
+                raw_case_id = urllib.parse.unquote(path.split("/")[-2])
                 try:
+                    case_id = validate_case_id(raw_case_id)
                     # Switch cases
                     case = self.case_manager.open_case(case_id)
                     case_dir = self.case_manager.get_active_case_dir()
@@ -1227,7 +1459,11 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             return
 
         elif path == "/api/playback/speed":
-            speed = float(payload.get("speed", 1.0))
+            try:
+                speed = float(payload.get("speed", 1.0))
+            except (ValueError, TypeError):
+                self._send_json({"success": False, "error": "Invalid speed value"}, status=HTTPStatus.BAD_REQUEST)
+                return
             if self.runtime_pipeline is not None and getattr(self.runtime_pipeline, 'playback_controller', None):
                 pc = self.runtime_pipeline.playback_controller
                 pc.set_speed(speed)
@@ -1239,12 +1475,16 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
         elif path == "/api/playback/seek":
             if self.runtime_pipeline is not None and getattr(self.runtime_pipeline, 'playback_controller', None):
                 pc = self.runtime_pipeline.playback_controller
-                if "time_ms" in payload:
-                    time_ms = float(payload["time_ms"])
-                elif "ratio" in payload:
-                    time_ms = float(payload["ratio"]) * pc.max_duration_ms
-                else:
-                    time_ms = 0.0
+                try:
+                    if "time_ms" in payload:
+                        time_ms = float(payload["time_ms"])
+                    elif "ratio" in payload:
+                        time_ms = float(payload["ratio"]) * pc.max_duration_ms
+                    else:
+                        time_ms = 0.0
+                except (ValueError, TypeError):
+                    self._send_json({"success": False, "error": "Invalid seek position"}, status=HTTPStatus.BAD_REQUEST)
+                    return
                 pc.seek(time_ms)
                 self._send_json({"success": True, "current_time_ms": pc.current_time_ms})
             else:
@@ -1261,7 +1501,8 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json({"success": False, "error": "Playback controller not found"}, status=HTTPStatus.BAD_REQUEST)
             except Exception as e:
-                self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                logger.exception(f"[PLAYBACK] Fast scan start failed: {e}")
+                self._send_json({"success": False, "error": "Failed to start fast scan"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif path == "/api/playback/fast-scan/pause":
@@ -1287,7 +1528,12 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             return
 
         elif path.startswith("/api/cases/") and path.endswith("/export"):
-            case_id = path.split("/")[3]
+            raw_case_id = urllib.parse.unquote(path.split("/")[3])
+            try:
+                case_id = validate_case_id(raw_case_id)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.BAD_REQUEST)
+                return
             if self.case_manager:
                 cm = self.case_manager
                 try:
@@ -1296,7 +1542,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     
                     def run_export():
                         try:
-                            case_dir = Path(cm.cases_dir) / case_id
+                            case_dir = resolve_safe_case_dir(cm.cases_dir, case_id)
                             
                             # 1. Save route.json
                             if hasattr(self, 'runtime_pipeline') and self.runtime_pipeline and self.runtime_pipeline.route_recorder:
@@ -1405,23 +1651,28 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 can_correct = is_active and t_state not in (_TS.UNSELECTED, _TS.REJECTED, _TS.LOST_PERMANENTLY)
                 is_correction = can_correct and not start_new
                 
-                if track_id is not None:
-                    if is_correction:
-                        ok = self.runtime_pipeline.correct_target_by_id(cam_id, int(track_id))
-                    else:
-                        ok = self.runtime_pipeline.select_target_by_id(cam_id, int(track_id))
-                    selected_id = int(track_id) if ok else None
-                elif (x is not None and y is not None) or ("norm_x" in payload and "norm_y" in payload):
-                    norm_x = payload.get("norm_x")
-                    norm_y = payload.get("norm_y")
-                    norm_x = float(norm_x) if norm_x is not None else None
-                    norm_y = float(norm_y) if norm_y is not None else None
-                    px_x = float(x) if x is not None else 0.0
-                    px_y = float(y) if y is not None else 0.0
-                    if is_correction:
-                        selected_id = self.runtime_pipeline.correct_target_on_camera(cam_id, px_x, px_y, norm_x=norm_x, norm_y=norm_y)
-                    else:
-                        selected_id = self.runtime_pipeline.select_target_on_camera(cam_id, px_x, px_y, norm_x=norm_x, norm_y=norm_y)
+                try:
+                    if track_id is not None:
+                        tid = int(track_id)
+                        if is_correction:
+                            ok = self.runtime_pipeline.correct_target_by_id(cam_id, tid)
+                        else:
+                            ok = self.runtime_pipeline.select_target_by_id(cam_id, tid)
+                        selected_id = tid if ok else None
+                    elif (x is not None and y is not None) or ("norm_x" in payload and "norm_y" in payload):
+                        norm_x = payload.get("norm_x")
+                        norm_y = payload.get("norm_y")
+                        norm_x = float(norm_x) if norm_x is not None else None
+                        norm_y = float(norm_y) if norm_y is not None else None
+                        px_x = float(x) if x is not None else 0.0
+                        px_y = float(y) if y is not None else 0.0
+                        if is_correction:
+                            selected_id = self.runtime_pipeline.correct_target_on_camera(cam_id, px_x, px_y, norm_x=norm_x, norm_y=norm_y)
+                        else:
+                            selected_id = self.runtime_pipeline.select_target_on_camera(cam_id, px_x, px_y, norm_x=norm_x, norm_y=norm_y)
+                except (ValueError, TypeError):
+                    self._send_json({"success": False, "error": "Invalid target selection coordinates or track_id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
 
                 logger.info(f"[TARGET] Target locked: ID={selected_id}, ActiveCam='{self.runtime_pipeline.active_camera_id}', Correction={is_correction}")
                 if selected_id is not None:
@@ -1597,7 +1848,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 })
             except Exception as e:
                 logger.exception(f"[SERVER] Failed to apply discovered cameras: {e}")
-                self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                self._send_json({"success": False, "error": "Failed to apply discovered cameras"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif path == "/api/system/switch_source":
@@ -1616,6 +1867,9 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 file_path = str(raw_path).strip().strip('"').strip("'") if raw_path is not None else ""
                 if not file_path:
                     self._send_json({"success": False, "error": "No file path provided"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if "://" in file_path and not _is_safe_network_stream_url(file_path):
+                    self._send_json({"success": False, "error": "Disallowed stream URL scheme or host"}, status=HTTPStatus.BAD_REQUEST)
                     return
 
                 source_val = file_path
@@ -1727,7 +1981,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     
             except Exception as e:
                 logger.exception(f"[SERVER] Failed to switch source: {e}")
-                self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                self._send_json({"success": False, "error": "Failed to switch source"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif path == "/api/audit/clear":
@@ -1795,9 +2049,17 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             return None
 
         src_str = str(source_param).strip()
-        is_url = src_str.startswith(("http://", "https://", "rtsp://"))
+        if "://" in src_str and not _is_safe_network_stream_url(src_str):
+            logger.warning(f"[SECURITY] Blocked unsafe preview stream URL: {src_str}")
+            return None
+
+        is_url = src_str.lower().startswith(("http://", "https://", "rtsp://"))
         if is_url:
+            if not _is_safe_network_stream_url(src_str):
+                return None
             src = src_str
+        elif source_type == "rtsp":
+            return None
         elif source_type == "webcam" or src_str.isdigit():
             try:
                 src = int(src_str)
@@ -1820,22 +2082,29 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             if isinstance(src, int) and sys.platform.startswith("win"):
                 cap = cv2.VideoCapture(src, cv2.CAP_DSHOW)
                 if not cap or not cap.isOpened():
+                    if cap:
+                        cap.release()
                     cap = cv2.VideoCapture(src, cv2.CAP_MSMF)
                 if not cap or not cap.isOpened():
+                    if cap:
+                        cap.release()
                     cap = cv2.VideoCapture(src)
             else:
                 cap = cv2.VideoCapture(src)
                 # Auto-detect IP Webcam endpoint for HTTP/HTTPS roots
-                if (not cap or not cap.isOpened()) and isinstance(src, str) and src.startswith(("http://", "https://")):
-                    import urllib.parse
+                if (not cap or not cap.isOpened()) and isinstance(src, str) and src.lower().startswith(("http://", "https://")):
                     try:
                         parsed = urllib.parse.urlparse(src)
                         if parsed.path in ("", "/"):
                             candidate = src.rstrip("/") + "/video"
                             alt_cap = cv2.VideoCapture(candidate)
                             if alt_cap and alt_cap.isOpened():
+                                if cap:
+                                    cap.release()
                                 cap = alt_cap
                                 src = candidate
+                            elif alt_cap:
+                                alt_cap.release()
                     except Exception:
                         pass
             if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):

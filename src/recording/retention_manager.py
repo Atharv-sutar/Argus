@@ -68,14 +68,17 @@ class RetentionManager:
             return False
 
         if fpath_str:
-            fpath = Path(fpath_str)
-            if fpath.is_file():
+            root_dir = self.output_dir.resolve()
+            fpath = Path(fpath_str).resolve()
+            if not fpath.is_relative_to(root_dir):
+                logger.warning(f"[RETENTION] Refusing to delete segment outside output_dir: {fpath}")
+            elif fpath.is_file():
                 try:
                     fpath.unlink()
                     logger.debug(f"[RETENTION] Deleted segment file: {fpath.name}")
-                    # Prune empty parent directory
+                    # Prune empty parent directory strictly inside output_dir
                     parent = fpath.parent
-                    while parent != self.output_dir and parent.exists():
+                    while parent != root_dir and parent.is_relative_to(root_dir) and parent.exists():
                         if not any(parent.iterdir()):
                             parent.rmdir()
                             parent = parent.parent

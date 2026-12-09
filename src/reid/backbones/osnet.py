@@ -242,7 +242,7 @@ def _load_pretrained_weights(model: nn.Module, model_key: str, require_pretraine
     
     if os.path.exists(local_path):
         try:
-            state_dict = torch.load(local_path, map_location="cpu", weights_only=False)
+            state_dict = torch.load(local_path, map_location="cpu", weights_only=True)
             source = local_path
         except Exception as e:
             logger.warning(f"Failed loading local checkpoint {local_path}: {e}")
@@ -251,7 +251,9 @@ def _load_pretrained_weights(model: nn.Module, model_key: str, require_pretraine
         url = OSNET_URLS.get(model_key)
         if url:
             try:
-                state_dict = load_state_dict_from_url(url, map_location="cpu", progress=False)
+                state_dict = load_state_dict_from_url(
+                    url, map_location="cpu", progress=False, weights_only=True
+                )
                 source = url
             except Exception as e:
                 logger.warning(f"Could not load OSNet weights from URL {url}: {e}")

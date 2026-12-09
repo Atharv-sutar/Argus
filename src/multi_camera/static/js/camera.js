@@ -416,7 +416,11 @@ class CameraManager {
     } catch (err) {
       if (this.app && this.app._isShuttingDown) return;
       const msg = err.name === 'AbortError' ? 'Scan timed out after 15s' : err.message;
-      this.listEl.innerHTML = `<div class="empty-state">Discovery failed: ${msg}</div>`;
+      this.listEl.innerHTML = '';
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'empty-state';
+      emptyEl.textContent = `Discovery failed: ${msg}`;
+      this.listEl.appendChild(emptyEl);
       try {
         if (this.app && typeof this.app.showToast === 'function') {
           this.app.showToast(`Discovery failed: ${msg}`, 'error');
@@ -482,8 +486,8 @@ class CameraManager {
       card.className = 'camera-card';
       card.innerHTML = `
         <div class="cam-meta">
-          <span class="cam-name">${cam.name}</span>
-          <span class="cam-desc">${cam.width}x${cam.height} @ ${cam.fps}fps</span>
+          <span class="cam-name">${API.escapeHtml(cam.name)}</span>
+          <span class="cam-desc">${API.escapeHtml(cam.width)}x${API.escapeHtml(cam.height)} @ ${API.escapeHtml(cam.fps)}fps</span>
         </div>
         <button class="cam-add-btn">+ Add</button>
       `;

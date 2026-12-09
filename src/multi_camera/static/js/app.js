@@ -884,19 +884,26 @@ class SurveillanceApp {
                 const tr = document.createElement('tr');
                 tr.style.borderBottom = '1px solid var(--border-color)';
                 const isActive = (c.case_id === this.activeCaseId);
-                
+                const safeId = API.escapeHtml(c.case_id);
+                const safeStatus = API.escapeHtml(c.status);
+                const safeDate = API.escapeHtml(new Date(c.created_at).toLocaleString());
+
                 tr.innerHTML = `
-                    <td style="padding: 8px;">${c.case_id} ${isActive ? '<span style="color:var(--cyan-bright)">(Active)</span>' : ''}</td>
-                    <td style="padding: 8px;">${c.status}</td>
-                    <td style="padding: 8px;">${new Date(c.created_at).toLocaleString()}</td>
+                    <td style="padding: 8px;">${safeId} ${isActive ? '<span style="color:var(--cyan-bright)">(Active)</span>' : ''}</td>
+                    <td style="padding: 8px;">${safeStatus}</td>
+                    <td style="padding: 8px;">${safeDate}</td>
                     <td style="padding: 8px;">
                         ${!isActive
-                            ? `<button class="btn btn-primary" onclick="window.appInstance.openCase('${c.case_id}')" style="padding: 2px 6px; font-size: 12px;">Open</button>`
-                            : `<button class="btn btn-secondary" onclick="window.appInstance.closeCase('${c.case_id}')" style="padding: 2px 6px; font-size: 12px;">Close</button>`}
-                        <button class="btn btn-secondary" onclick="window.appInstance.deleteCase('${c.case_id}')" style="padding: 2px 6px; font-size: 12px;">Del</button>
-                        <button class="btn btn-secondary" onclick="window.appInstance.exportCase('${c.case_id}')" style="padding: 2px 6px; font-size: 12px; margin-left: 4px;">Export</button>
+                            ? `<button class="btn btn-primary js-case-open" style="padding: 2px 6px; font-size: 12px;">Open</button>`
+                            : `<button class="btn btn-secondary js-case-close" style="padding: 2px 6px; font-size: 12px;">Close</button>`}
+                        <button class="btn btn-secondary js-case-del" style="padding: 2px 6px; font-size: 12px;">Del</button>
+                        <button class="btn btn-secondary js-case-export" style="padding: 2px 6px; font-size: 12px; margin-left: 4px;">Export</button>
                     </td>
                 `;
+                tr.querySelector('.js-case-open')?.addEventListener('click', () => this.openCase(c.case_id));
+                tr.querySelector('.js-case-close')?.addEventListener('click', () => this.closeCase(c.case_id));
+                tr.querySelector('.js-case-del')?.addEventListener('click', () => this.deleteCase(c.case_id));
+                tr.querySelector('.js-case-export')?.addEventListener('click', () => this.exportCase(c.case_id));
                 this.caseTableBody.appendChild(tr);
             });
         } catch (err) {
@@ -958,7 +965,7 @@ class SurveillanceApp {
                         this.exportStatus.textContent = 'Package ready!';
                         this.exportProgressBar.style.width = '100%';
                         this.exportDownloadLink.style.display = 'block';
-                        this.exportDownloadLink.href = `${API.baseUrl}/api/cases/${cid}/export/download`;
+                        this.exportDownloadLink.href = `${API.baseUrl}/api/cases/${encodeURIComponent(cid)}/export/download`;
                     } else if (status.status === 'error') {
                         clearInterval(this.exportPollTimer);
                         this.exportStatus.textContent = 'Error: ' + status.error;
@@ -1191,7 +1198,7 @@ class SurveillanceApp {
               lastDateStr = dateStr;
               htmlParts.push(`
                 <div class="audit-date-divider">
-                  <span>📅 ${dateStr}</span>
+                  <span>📅 ${API.escapeHtml(dateStr)}</span>
                 </div>
               `);
             }
@@ -1205,19 +1212,19 @@ class SurveillanceApp {
             
             const detailObj = log.detail || log.details || {};
             const detailStr = (typeof detailObj === 'object') ? JSON.stringify(detailObj) : String(detailObj);
-            const camTag = log.camera_id ? `<span style="background: rgba(255,255,255,0.08); padding: 1px 6px; border-radius: 3px; color: #a1a1aa; margin-right: 6px; font-size: 10px;">${log.camera_id}</span>` : '';
+            const camTag = log.camera_id ? `<span style="background: rgba(255,255,255,0.08); padding: 1px 6px; border-radius: 3px; color: #a1a1aa; margin-right: 6px; font-size: 10px;">${API.escapeHtml(log.camera_id)}</span>` : '';
             
             htmlParts.push(`<div style="margin-bottom: 6px; display: flex; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 4px; align-items: baseline;">
-              <span style="color: #64748b; min-width: 80px; font-family: monospace;">[${timeStr}]</span>
-              <span style="color: ${color}; min-width: 160px; font-weight: 600;">${log.event_type}</span>
-              <span style="color: #cbd5e1; word-break: break-all; flex: 1;">${camTag}${detailStr}</span>
+              <span style="color: #64748b; min-width: 80px; font-family: monospace;">[${API.escapeHtml(timeStr)}]</span>
+              <span style="color: ${color}; min-width: 160px; font-weight: 600;">${API.escapeHtml(log.event_type)}</span>
+              <span style="color: #cbd5e1; word-break: break-all; flex: 1;">${camTag}${API.escapeHtml(detailStr)}</span>
             </div>`);
           }
           auditModalContainer.innerHTML = htmlParts.join('');
         }
       } catch(e) {
         if (auditModalContainer) {
-           auditModalContainer.innerHTML = `<div style="color: var(--red-glow);">Failed to load audit logs: ${e.message}</div>`;
+           auditModalContainer.innerHTML = `<div style="color: var(--red-glow);">Failed to load audit logs: ${API.escapeHtml(e.message)}</div>`;
         }
       }
     };
@@ -1458,19 +1465,30 @@ class SurveillanceApp {
       floors.forEach(f => filterFloor.add(new Option(f, f)));
     }
     
-    tbody.innerHTML = cameras.map(c => `
+    tbody.innerHTML = cameras.map(c => {
+      const safeId = API.escapeHtml(c.camera_id);
+      const safeName = API.escapeHtml(c.name);
+      const safeType = API.escapeHtml(c.source_type);
+      const safeSource = API.escapeHtml(c.source);
+      const safeFloor = API.escapeHtml(c.floor || '-');
+      const safeZone = API.escapeHtml(c.zone || '-');
+      return `
       <tr style="border-bottom: 1px solid var(--border-color); background: ${c.enabled ? 'transparent' : 'rgba(255,0,0,0.05)'}">
-        <td style="padding: 8px;"><input type="checkbox" class="list-item-checkbox" data-id="${c.camera_id}"></td>
-        <td style="padding: 8px; font-family: monospace;">${c.camera_id}</td>
-        <td style="padding: 8px;">${c.name} ${c.enabled ? '' : '<span style="color:var(--red-glow); font-size:10px;">(DISABLED)</span>'}</td>
-        <td style="padding: 8px;">${c.source_type}</td>
-        <td style="padding: 8px; font-size: 11px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${c.source}">${c.source}</td>
-        <td style="padding: 8px;">${c.floor || '-'} / ${c.zone || '-'}</td>
+        <td style="padding: 8px;"><input type="checkbox" class="list-item-checkbox" data-id="${safeId}"></td>
+        <td style="padding: 8px; font-family: monospace;">${safeId}</td>
+        <td style="padding: 8px;">${safeName} ${c.enabled ? '' : '<span style="color:var(--red-glow); font-size:10px;">(DISABLED)</span>'}</td>
+        <td style="padding: 8px;">${safeType}</td>
+        <td style="padding: 8px; font-size: 11px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${safeSource}">${safeSource}</td>
+        <td style="padding: 8px;">${safeFloor} / ${safeZone}</td>
         <td style="padding: 8px;">
-          <button class="btn btn-secondary btn-xs" onclick="window.app.toggleCameraState('${c.camera_id}')">${c.enabled ? 'Disable' : 'Enable'}</button>
+          <button class="btn btn-secondary btn-xs js-toggle-cam" data-camera-id="${safeId}">${c.enabled ? 'Disable' : 'Enable'}</button>
         </td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
+    tbody.querySelectorAll('.js-toggle-cam').forEach(btn => {
+      btn.addEventListener('click', () => this.toggleCameraState(btn.dataset.cameraId));
+    });
   }
   
   async toggleCameraState(cameraId) {
@@ -1734,29 +1752,32 @@ class SurveillanceApp {
       tile.className = tileClass;
       tile.id = `tile-${cam.camera_id}`;
       tile.dataset.cameraId = cam.camera_id;
+      const safeCamId = API.escapeHtml(cam.camera_id);
+      const safeCamName = API.escapeHtml(cam.name || cam.camera_id);
+      const safeAltName = API.escapeHtml(cam.name || '');
 
       tile.innerHTML = `
         <div class="camera-tile-header">
           <div class="tile-cam-info">
-            <span class="tile-cam-name">${cam.name || cam.camera_id}</span>
-            <span class="tile-cam-id">[${cam.camera_id}]</span>
+            <span class="tile-cam-name">${safeCamName}</span>
+            <span class="tile-cam-id">[${safeCamId}]</span>
           </div>
           <div class="tile-header-actions">
-            <button class="btn-focus-quick" data-cam="${cam.camera_id}" title="Focus this camera feed">Focus Feed</button>
-            <span class="tile-cam-badge ${badgeClass}" id="badge-${cam.camera_id}">${badgeText}</span>
+            <button class="btn-focus-quick" data-cam="${safeCamId}" title="Focus this camera feed">Focus Feed</button>
+            <span class="tile-cam-badge ${badgeClass}" id="badge-${safeCamId}">${badgeText}</span>
           </div>
         </div>
 
-        <div class="camera-tile-video" id="stage-${cam.camera_id}">
+        <div class="camera-tile-video" id="stage-${safeCamId}">
           <img class="camera-feed-img" 
-               id="img-${cam.camera_id}"
-               src="${feedUrl}" 
-               alt="${cam.name}">
+               id="img-${safeCamId}"
+               src="${API.escapeHtml(feedUrl)}" 
+               alt="${safeAltName}">
           
           <div class="camera-tile-overlay">
-            <button class="tile-overlay-btn btn-focus-cam" data-cam="${cam.camera_id}">Set Active</button>
+            <button class="tile-overlay-btn btn-focus-cam" data-cam="${safeCamId}">Set Active</button>
             <span class="tile-overlay-hint" style="font-size:10px; color:#94a3b8;">${isAct ? 'Click: Correct Target | Shift+Click: New Target' : 'Click: Focus this Feed'}</span>
-            <button class="tile-overlay-btn btn-snap-cam" data-cam="${cam.camera_id}">+ Angle</button>
+            <button class="tile-overlay-btn btn-snap-cam" data-cam="${safeCamId}">+ Angle</button>
           </div>
         </div>
       `;
@@ -2092,7 +2113,7 @@ class SurveillanceApp {
           const dateStr = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
           if (dateStr !== lastDateStr) {
             lastDateStr = dateStr;
-            htmlParts.push(`<div style="margin: 8px 0 4px 0; padding: 2px 6px; background: rgba(255,255,255,0.06); border-radius: 3px; color: var(--text-dim); font-size: 10px; font-weight: 600;">📅 ${dateStr}</div>`);
+            htmlParts.push(`<div style="margin: 8px 0 4px 0; padding: 2px 6px; background: rgba(255,255,255,0.06); border-radius: 3px; color: var(--text-dim); font-size: 10px; font-weight: 600;">📅 ${API.escapeHtml(dateStr)}</div>`);
           }
 
           const timeStr = d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -2103,15 +2124,16 @@ class SurveillanceApp {
           if (log.event_type.includes('CORRECTION') || log.event_type.includes('EXPAND') || log.event_type.includes('UNCERTAIN')) color = '#f59e0b';
           
           const detailObj = log.detail || log.details || {};
-          let detStr = (typeof detailObj === 'object') ? JSON.stringify(detailObj) : String(detailObj);
+          const fullDetStr = (typeof detailObj === 'object') ? JSON.stringify(detailObj) : String(detailObj);
+          let detStr = fullDetStr;
           if (detStr.length > 55) {
              detStr = detStr.substring(0, 52) + '...';
           }
           
           htmlParts.push(`<div style="margin-bottom: 4px; display: flex; gap: 8px; font-size: 11px;">
-            <span style="color: #64748b;">[${timeStr}]</span>
-            <span style="color: ${color}; min-width: 120px; font-weight: 600;">${log.event_type}</span>
-            <span style="color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title='${JSON.stringify(detailObj)}'>${detStr}</span>
+            <span style="color: #64748b;">[${API.escapeHtml(timeStr)}]</span>
+            <span style="color: ${color}; min-width: 120px; font-weight: 600;">${API.escapeHtml(log.event_type)}</span>
+            <span style="color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${API.escapeHtml(fullDetStr)}">${API.escapeHtml(detStr)}</span>
           </div>`);
         }
         
@@ -2227,8 +2249,8 @@ class SurveillanceApp {
       const gAuto = st.gallery ? st.gallery.auto_count : (st.gallery_auto || 0);
 
       if (scoreKeys.length > 0) {
-        const scoreStr = scoreKeys.map(k => `#${k}: ${(scores[k]).toFixed(2)}`).join(' | ');
-        this.cardTargetSamples.innerHTML = `<span style="color:#00f2fe;font-weight:600;">Sim: ${scoreStr}</span> (${gMan}m/${gAuto}a)`;
+        const scoreStr = scoreKeys.map(k => `#${API.escapeHtml(k)}: ${Number(scores[k]).toFixed(2)}`).join(' | ');
+        this.cardTargetSamples.innerHTML = `<span style="color:#00f2fe;font-weight:600;">Sim: ${scoreStr}</span> (${Number(gMan)}m/${Number(gAuto)}a)`;
       } else {
         this.cardTargetSamples.textContent = `${gMan} manual / ${gAuto} auto`;
       }
@@ -2283,10 +2305,10 @@ class SurveillanceApp {
             html += `
               <div class="trail-step-card ${isActive ? 'active' : ''}">
                 <div class="trail-step-left">
-                  <span class="trail-node-badge">📷 ${camId}</span>
-                  <span class="trail-event-tag ${tagClass}">${tagLabel}</span>
+                  <span class="trail-node-badge">📷 ${API.escapeHtml(camId)}</span>
+                  <span class="trail-event-tag ${tagClass}">${API.escapeHtml(tagLabel)}</span>
                 </div>
-                <span class="trail-step-time">${timeStr}</span>
+                <span class="trail-step-time">${API.escapeHtml(timeStr)}</span>
               </div>
             `;
 
@@ -2301,7 +2323,7 @@ class SurveillanceApp {
               html += `
                 <div class="trail-connector-vertical">
                   <span class="trail-connector-arrow">↓</span>
-                  ${durationStr ? `<span style="font-size: 9.5px; color: var(--text-dim);">${durationStr}</span>` : ''}
+                  ${durationStr ? `<span style="font-size: 9.5px; color: var(--text-dim);">${API.escapeHtml(durationStr)}</span>` : ''}
                 </div>
               `;
             }
@@ -2446,10 +2468,13 @@ class SurveillanceApp {
     const tagClass = isMan ? 'badge-manual' : 'badge-auto';
     const tagLabel = isMan ? 'MANUAL' : 'AUTO';
     const qualityPct = Math.round((thumb.quality_score || thumb.confidence || 0.9) * 100);
-    const imgSrc = thumb.image_b64 ? `data:image/jpeg;base64,${thumb.image_b64}` : '';
+    const validB64 = typeof thumb.image_b64 === 'string' && /^[A-Za-z0-9+/=\s]+$/.test(thumb.image_b64);
+    const imgSrc = validB64 ? `data:image/jpeg;base64,${thumb.image_b64}` : '';
+    const safeEntryId = API.escapeHtml(thumb.entry_id);
+    const safeCamId = API.escapeHtml(thumb.camera_id || 'cam_0');
 
     return `
-      <div class="gallery-crop-card" title="Entry: ${thumb.entry_id} | Camera: ${thumb.camera_id}">
+      <div class="gallery-crop-card" title="Entry: ${safeEntryId} | Camera: ${safeCamId}">
         <div class="crop-thumb-box">
           ${imgSrc ? `<img src="${imgSrc}" class="crop-thumb-img" alt="Target Crop">` : '<div style="color:#64748b;font-size:10px;">No image</div>'}
         </div>
@@ -2457,9 +2482,9 @@ class SurveillanceApp {
           <div class="crop-meta-top">
             <span class="crop-type-badge ${tagClass}">${tagLabel}</span>
             <span class="crop-quality-text">Q: ${qualityPct}%</span>
-            <button class="crop-delete-btn" data-entry="${thumb.entry_id}" title="Remove this angle">&times;</button>
+            <button class="crop-delete-btn" data-entry="${safeEntryId}" title="Remove this angle">&times;</button>
           </div>
-          <div class="crop-cam-text">${thumb.camera_id || 'cam_0'}</div>
+          <div class="crop-cam-text">${safeCamId}</div>
           <div class="crop-time-text">${thumb.timestamp_ms ? `${(thumb.timestamp_ms / 1000).toFixed(1)}s` : 'Captured'}</div>
         </div>
       </div>

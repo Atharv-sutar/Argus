@@ -325,6 +325,18 @@ class CameraGraph:
                     f"Typical transition > max transition on edge {src}->{tgt}"
                 )
 
+        # Validate camera IDs do not contain path traversal characters
+        for cam in self._nodes.values():
+            cid = cam.camera_id
+            if (
+                not isinstance(cid, str)
+                or not cid
+                or cid in (".", "..")
+                or ".." in cid
+                or any(ch in cid for ch in ("/", "\\", ":", "\x00"))
+            ):
+                errors.append(f"Invalid camera_id '{cid}': path separators or traversal sequences are not allowed")
+
         # Check that enabled cameras have valid sources
         for cam in self._nodes.values():
             if cam.enabled and cam.source is None:

@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +9,33 @@ from typing import List, Optional
 from src.case.types import Case, CaseSummary
 
 logger = logging.getLogger(__name__)
+
+_SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def validate_case_id(case_id: str) -> str:
+    """Validate that a case_id is a safe single path segment without traversal."""
+    if not isinstance(case_id, str):
+        raise ValueError("Invalid case_id: must be a string.")
+    if not case_id or case_id in (".", "..") or ".." in case_id:
+        raise ValueError(f"Invalid case_id '{case_id}': traversal or empty identifier is not allowed.")
+    if not _SAFE_CASE_ID_RE.match(case_id):
+        raise ValueError(
+            f"Invalid case_id '{case_id}': must start with an alphanumeric character and "
+            "contain only letters, digits, '_', '-', or '.' (max 128 chars)."
+        )
+    return case_id
+
+
+def resolve_safe_case_dir(cases_dir: Path, case_id: str) -> Path:
+    """Validate case_id and resolve its directory strictly inside cases_dir."""
+    clean_id = validate_case_id(case_id)
+    base_dir = Path(cases_dir).resolve()
+    case_dir = (base_dir / clean_id).resolve()
+    if case_dir.parent != base_dir or not case_dir.is_relative_to(base_dir):
+        raise ValueError(f"Invalid case_id '{case_id}': resolves outside cases directory.")
+    return case_dir
+
 
 class CaseManager:
     """Manages creation, loading, saving, and switching of investigation cases."""
@@ -20,7 +48,7 @@ class CaseManager:
     def create_case(self, case_id: str, mode: str, operator: str = "",
                     notes: str = "", footage_path: Optional[str] = None) -> Case:
         """Create a new case folder with all sub-files initialized."""
-        case_dir = self.cases_dir / case_id
+        case_dir = resolve_safe_case_dir(self.cases_dir, case_id)
         if case_dir.exists():
             raise ValueError(f"Case {case_id} already exists.")
 
@@ -60,7 +88,7 @@ class CaseManager:
 
     def open_case(self, case_id: str) -> Case:
         """Load an existing case."""
-        case_dir = self.cases_dir / case_id
+        case_dir = resolve_safe_case_dir(self.cases_dir, case_id)
         if not case_dir.exists():
             raise ValueError(f"Case {case_id} does not exist.")
 
@@ -109,15 +137,15 @@ class CaseManager:
 
     def delete_case(self, case_id: str) -> None:
         """Permanently delete a case folder."""
+        case_dir = resolve_safe_case_dir(self.cases_dir, case_id)
         if self.active_case and self.active_case.case_id == case_id:
             self.close_case()
-            
-        case_dir = self.cases_dir / case_id
+
         if case_dir.exists():
             shutil.rmtree(case_dir)
             logger.info(f"Deleted case {case_id}")
-            
+
     def get_active_case_dir(self) -> Optional[Path]:
         if self.active_case:
-            return self.cases_dir / self.active_case.case_id
+            return resolve_safe_case_dir(self.cases_dir, self.active_case.case_id)
         return None

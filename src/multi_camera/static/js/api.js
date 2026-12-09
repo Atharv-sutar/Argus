@@ -8,6 +8,16 @@
 const API = {
   baseUrl: '',
 
+  escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  },
+
   async getGraph() {
     const attempt = async () => {
       const controller = new AbortController();
@@ -358,7 +368,7 @@ const API = {
       const payload = { text };
       if (annotationType) payload.annotation_type = annotationType;
       
-      const res = await fetch(`${this.baseUrl}/api/annotations/${annotationId}`, {
+      const res = await fetch(`${this.baseUrl}/api/annotations/${encodeURIComponent(annotationId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -373,7 +383,7 @@ const API = {
 
   async deleteAnnotation(annotationId) {
     try {
-      const res = await fetch(`${this.baseUrl}/api/annotations/${annotationId}`, {
+      const res = await fetch(`${this.baseUrl}/api/annotations/${encodeURIComponent(annotationId)}`, {
         method: 'DELETE'
       });
       const data = await res.json().catch(() => ({}));
@@ -417,7 +427,7 @@ const API = {
 
   async openCase(caseId) {
     try {
-      const res = await fetch(`${this.baseUrl}/api/cases/${caseId}/open`, {
+      const res = await fetch(`${this.baseUrl}/api/cases/${encodeURIComponent(caseId)}/open`, {
         method: 'POST'
       });
       const data = await res.json().catch(() => ({}));
@@ -430,7 +440,7 @@ const API = {
 
   async closeCase(caseId) {
     try {
-      const res = await fetch(`${this.baseUrl}/api/cases/${caseId}/close`, {
+      const res = await fetch(`${this.baseUrl}/api/cases/${encodeURIComponent(caseId)}/close`, {
         method: 'POST'
       });
       const data = await res.json().catch(() => ({}));
@@ -443,7 +453,7 @@ const API = {
 
   async deleteCase(caseId) {
     try {
-      const res = await fetch(`${this.baseUrl}/api/cases/${caseId}`, {
+      const res = await fetch(`${this.baseUrl}/api/cases/${encodeURIComponent(caseId)}`, {
         method: 'DELETE'
       });
       const data = await res.json().catch(() => ({}));
@@ -457,7 +467,7 @@ const API = {
 
   async startExport(caseId) {
     try {
-      const res = await fetch(`${this.baseUrl}/api/cases/${caseId}/export`, {
+      const res = await fetch(`${this.baseUrl}/api/cases/${encodeURIComponent(caseId)}/export`, {
         method: 'POST'
       });
       const data = await res.json().catch(() => ({}));
@@ -470,7 +480,7 @@ const API = {
 
   async getExportStatus(caseId) {
     try {
-      const res = await fetch(`${this.baseUrl}/api/cases/${caseId}/export/status`);
+      const res = await fetch(`${this.baseUrl}/api/cases/${encodeURIComponent(caseId)}/export/status`);
       if (!res.ok) throw new Error('Failed to fetch status');
       return await res.json();
     } catch (err) {
