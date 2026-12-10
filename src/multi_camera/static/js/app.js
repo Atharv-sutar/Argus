@@ -467,7 +467,6 @@ class SurveillanceApp {
       await this.refreshGallery();
     };
     this.clearTargetFn = clearTargetFn;
-    window.clearTargetFn = clearTargetFn;
 
     const handleSwitchSource = async (mode) => {
       if (this._isSwitchingSource) {
@@ -2524,12 +2523,15 @@ class SurveillanceApp {
             <div class="empty-icon" style="color: #00f2fe;">&#128100;</div>
             <div class="empty-text" style="color: #00f2fe; margin-bottom: 8px;">Previous Gallery Loaded</div>
             <div class="empty-hint" style="color: #94a3b8; font-size: 11px;">Click on a person in any feed to resume tracking, or clear gallery.</div>
-            <button class="btn btn-danger btn-sm" style="margin-top: 12px;" onclick="window.clearTargetFn && window.clearTargetFn()">Clear Gallery</button>
+            <button class="btn btn-danger btn-sm js-clear-gallery-btn" style="margin-top: 12px;">Clear Gallery</button>
           </div>
           <div style="opacity: 0.5; pointer-events: none;">
             ${items.map(t => this.renderGalleryCard(t)).join('')}
           </div>
         `;
+        this.galleryCardsList.querySelector('.js-clear-gallery-btn')?.addEventListener('click', (e) => {
+          if (this.clearTargetFn) this.clearTargetFn(e);
+        });
         return;
       }
 

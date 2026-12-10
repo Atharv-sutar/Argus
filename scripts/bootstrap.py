@@ -27,12 +27,12 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 # Common non-torch core dependencies (import_name -> pip package specifier)
 CORE_DEPENDENCIES: Dict[str, str] = {
     "numpy": "numpy>=1.24.0",
-    "cv2": "opencv-python>=4.8.0",
+    "cv2": "opencv-python>=4.8.1.78",
     "scipy": "scipy>=1.11.0",
     "psutil": "psutil>=5.9.0",
     "yaml": "pyyaml>=6.0",
     "faiss": "faiss-cpu>=1.7.4",
-    "onnx": "onnx>=1.14.0",
+    "onnx": "onnx>=1.21.0",
     "ultralytics": "ultralytics>=8.0.0",
 }
 

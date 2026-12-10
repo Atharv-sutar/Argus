@@ -372,6 +372,155 @@ def test_frontend_xss_sanitization_present():
 
     assert "escapeHtml(" in api_js
     assert "window.appInstance" not in app_js
+    assert "window.clearTargetFn" not in app_js
     assert 'onclick="window.app.toggleCameraState' not in app_js
     assert "API.escapeHtml(" in app_js
     assert "API.escapeHtml(" in camera_js
+
+
+def test_http_response_splitting_and_origin_hardening(isolated_handler_state):
+    # Origin with userinfo, path, folded whitespace/CRLF, or query must not be reflected in Access-Control-Allow-Origin
+    for bad_origin in (
+        "http://evil.com@127.0.0.1",
+        "http://127.0.0.1/some/path",
+        "http://127.0.0.1\r\n Set-Cookie: evil=1",
+        "http://127.0.0.1:8765/%0d%0aSet-Cookie:evil=1",
+        "http://127.0.0.1:8765?x=1",
+    ):
+        resp_get = _http_request("GET", "/api/status", headers={"Origin": bad_origin})
+        assert b"Access-Control-Allow-Origin" not in resp_get
+        assert b"Set-Cookie: evil=1" not in resp_get
+
+        resp_post = _http_request("POST", "/api/target/clear", headers={"Origin": bad_origin}, body=b"{}")
+        assert resp_post.startswith(b"HTTP/1.0 403 ")
+
+    # Direct parser check ensures raw CR/LF/NUL characters are rejected
+    assert MappingAPIHandler._parse_allowed_local_origin(
+        SimpleNamespace(_get_server_port=lambda: 8765),
+        "http://127.0.0.1\r\nSet-Cookie: evil=1",
+        require_origin_only=True,
+    ) is None
+
+    # Host header with userinfo, path, or folded CRLF must be blocked
+    for bad_host in ("evil@127.0.0.1", "127.0.0.1/path", "127.0.0.1\r\n X-Inject: 1"):
+        resp = _http_request("GET", "/api/status", headers={"Host": bad_host})
+        assert resp.startswith(b"HTTP/1.0 403 ")
+
+    # Static assets use explicit allowlisted MIME types
+    resp_js = _http_request("GET", "/js/api.js")
+    assert b"200 OK" in resp_js
+    assert b"Content-Type: application/javascript; charset=utf-8" in resp_js
+
+
+def test_ssrf_obfuscated_metadata_ips_blocked(isolated_handler_state):
+    from src.multi_camera.ui_server import _is_safe_network_stream_url
+
+    assert _is_safe_network_stream_url("rtsp://192.168.1.50:554/stream1") is True
+    assert _is_safe_network_stream_url("http://127.0.0.1:8080/video") is True
+
+    for bad_url in (
+        "http://2852039166/latest/meta-data/",
+        "http://0xa9fea9fe/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[fe80::1]/latest",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://0.0.0.0:8080/video",
+        "rtsp://192.168.1.50/live\r\nInject: 1",
+    ):
+        assert _is_safe_network_stream_url(bad_url) is False
+
+    resp_apply = _http_request(
+        "POST",
+        "/api/cameras/apply_discovered",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"cameras": [{"source": "http://0xa9fea9fe/latest/", "name": "Evil"}]}).encode("utf-8"),
+    )
+    assert b"400 Bad Request" in resp_apply
+
+
+def test_media_directory_and_preview_confinement(isolated_handler_state, tmp_path, monkeypatch):
+    # Create a path guaranteed outside cwd and tempdir
+    outside_dir = Path.cwd().resolve().parent / "_argus_outside_test_dir"
+    resp_load = _http_request(
+        "POST",
+        "/api/cameras/load_directory",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"directory": str(outside_dir)}).encode("utf-8"),
+    )
+    assert resp_load.startswith(b"HTTP/1.0 403 ")
+
+    # Allowed directory inside tmp_path succeeds
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    (media_dir / "cam0.mp4").write_bytes(b"mock")
+    resp_ok = _http_request(
+        "POST",
+        "/api/cameras/load_directory",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"directory": str(media_dir)}).encode("utf-8"),
+    )
+    assert b"200 OK" in resp_ok
+
+    # switch_source also rejects outside media paths
+    MappingAPIHandler.runtime_pipeline = SimpleNamespace(
+        clear_target=lambda: None,
+        update_graph=lambda g: None,
+        set_active_camera=lambda c: True,
+        playback_controller=None,
+    )
+    resp_sw = _http_request(
+        "POST",
+        "/api/system/switch_source",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"mode": "video", "camera_id": "cam_0", "source": str(outside_dir)}).encode("utf-8"),
+    )
+    assert resp_sw.startswith(b"HTTP/1.0 403 ")
+
+    # /api/preview sets security headers for synthetic source and blocks outside files
+    resp_prev_syn = _http_request("GET", "/api/preview?source=synthetic&type=synthetic")
+    assert b"200 OK" in resp_prev_syn
+    assert b"X-Content-Type-Options: nosniff" in resp_prev_syn
+    assert b"X-Frame-Options: DENY" in resp_prev_syn
+
+    resp_prev_out = _http_request("GET", f"/api/preview?source={outside_dir / 'secret.mp4'}&type=video_file")
+    assert resp_prev_out.startswith(b"HTTP/1.0 503 ")
+
+    # /api/graph rejects video_file outside allowed media roots
+    bad_vid_graph = {
+        "cameras": [
+            {
+                "camera_id": "cam_0",
+                "name": "Outside Video",
+                "source": str(outside_dir / "secret.mp4"),
+                "source_type": "video_file",
+                "enabled": True,
+            }
+        ],
+        "edges": [],
+    }
+    resp_graph = _http_request(
+        "POST",
+        "/api/graph",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps(bad_vid_graph).encode("utf-8"),
+    )
+    assert b"400 Bad Request" in resp_graph
+
+
+def test_settings_validation_rejects_out_of_range_values(isolated_handler_state):
+    from src.core.config import AppConfig
+
+    MappingAPIHandler.runtime_pipeline = SimpleNamespace(config=AppConfig())
+    for bad_payload in (
+        {"reid": {"match_threshold": 1.5}},
+        {"reid": {"match_threshold": float("nan")}},
+        {"multi_camera": {"search": {"max_radius": 0}}},
+        {"tracking": {"track_buffer": -5}},
+    ):
+        resp = _http_request(
+            "POST",
+            "/api/settings",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(bad_payload).encode("utf-8"),
+        )
+        assert b"400 Bad Request" in resp

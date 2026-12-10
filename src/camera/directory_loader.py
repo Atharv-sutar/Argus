@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 from typing import List, Set, Union
@@ -55,6 +56,9 @@ def _friendly_camera_name(stem: str) -> str:
 
 def is_video_directory(dir_path: Union[str, Path]) -> bool:
     """Checks whether the given path is a directory containing at least one supported video file."""
+    raw = str(dir_path)
+    if not raw or "\x00" in raw:
+        return False
     p = Path(dir_path)
     if not p.is_dir():
         return False
@@ -74,9 +78,11 @@ def discover_video_files(dir_path: Union[str, Path]) -> List[Path]:
     """
     if isinstance(dir_path, str):
         dir_path = dir_path.strip().strip('"').strip("'")
-    p = Path(dir_path)
-    if not p.is_absolute():
-        p = (Path.cwd() / p).resolve()
+    raw = str(dir_path)
+    if not raw or "\x00" in raw:
+        raise ValueError("Invalid video directory path.")
+
+    p = Path(os.path.normpath(os.path.abspath(raw))).resolve()
 
     if not p.exists():
         raise FileNotFoundError(f"Directory not found: '{dir_path}'")
@@ -93,16 +99,19 @@ def discover_video_files(dir_path: Union[str, Path]) -> List[Path]:
     video_files = [
         entry
         for entry in p.iterdir()
-        if entry.is_file() and entry.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+        if not entry.is_symlink() and entry.is_file() and entry.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
     ]
 
-    # If no video files found in top-level directory, inspect immediate subdirectories
+    # If no video files found in top-level directory, inspect immediate non-escaping subdirectories
     if not video_files:
         for sub in p.iterdir():
-            if sub.is_dir():
-                for entry in sub.iterdir():
-                    if entry.is_file() and entry.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS:
-                        video_files.append(entry)
+            if sub.is_symlink() or not sub.is_dir():
+                continue
+            if not sub.resolve().is_relative_to(p):
+                continue
+            for entry in sub.iterdir():
+                if not entry.is_symlink() and entry.is_file() and entry.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS:
+                    video_files.append(entry)
 
     video_files.sort(key=_natural_sort_key)
     return video_files
