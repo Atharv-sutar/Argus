@@ -345,18 +345,14 @@ class SurveillanceApp {
         btnVideoDirSubmit.disabled = true;
         btnVideoDirSubmit.textContent = 'Loading...';
         this.showToast(`Scanning and loading video directory '${pathVal}'...`, 'info');
+        // Free browser HTTP/1.1 connection slots and stop old MJPEG handlers before switching sources
+        this.closeMatrixStreams();
 
         try {
           const res = await API.loadVideoDirectory(pathVal, transitVal);
           if (res && res.success) {
             closeVideoDirModal();
             this.showToast(`Loaded ${res.count} camera video(s)! Updating surveillance grid...`, 'success');
-
-            // Clean up existing img elements before reload
-            document.querySelectorAll('.camera-feed-img').forEach(img => {
-              img.onerror = null;
-              img.src = '';
-            });
 
             await this.loadLiveMatrix();
             if (this.currentMode === 'topology') {
@@ -367,6 +363,7 @@ class SurveillanceApp {
           }
         } catch (err) {
           this.showToast(`Directory load failed: ${err.message}`, 'error');
+          await this.loadLiveMatrix();
         } finally {
           btnVideoDirSubmit.disabled = false;
           btnVideoDirSubmit.textContent = 'Load Directory';
@@ -500,13 +497,15 @@ class SurveillanceApp {
           }
         }
         this.showToast(`Switching source to ${mode}...`, 'info');
+        this.closeMatrixStreams();
         const res = await API.switchSource(camId, mode, sourceVal);
         if (res.success) {
           this.showToast(`Source successfully switched to ${mode}. Restarting feeds...`, 'success');
-          this.closeMatrixStreams();
           await this.loadLiveMatrix();
           await this.refreshStatus();
           await this.refreshGallery();
+        } else {
+          await this.loadLiveMatrix();
         }
       } catch (err) {
         this.showToast(`Failed to switch source: ${err.message}`, 'error');
@@ -603,30 +602,56 @@ class SurveillanceApp {
       });
     }
 
+    const submitPlaybackSeek = async (timeMs = null, ratio = null) => {
+      if (this._seekInFlight) {
+        this._pendingSeek = { timeMs, ratio };
+        return;
+      }
+      this._seekInFlight = true;
+      try {
+        await API.playbackSeek(timeMs, ratio);
+      } finally {
+        this._seekInFlight = false;
+        const next = this._pendingSeek;
+        this._pendingSeek = null;
+        if (next) {
+          await submitPlaybackSeek(next.timeMs, next.ratio);
+        }
+      }
+    };
+
     const scrubber = document.getElementById('playback-scrubber');
     if (scrubber) {
-      scrubber.addEventListener('mousedown', () => { this._isDraggingScrubber = true; });
-      scrubber.addEventListener('touchstart', () => { this._isDraggingScrubber = true; }, { passive: true });
-      
+      const startDrag = () => { this._isDraggingScrubber = true; };
+      scrubber.addEventListener('mousedown', startDrag);
+      scrubber.addEventListener('touchstart', startDrag, { passive: true });
+      scrubber.addEventListener('input', (e) => {
+        this._isDraggingScrubber = true;
+        const timeDisplay = document.getElementById('playback-time-display');
+        const maxMs = this.currentStatus?.playback?.max_duration_ms || 0;
+        if (timeDisplay && maxMs > 0) {
+          const ratio = Math.max(0.0, Math.min(1.0, parseFloat(e.target.value) / 100.0));
+          const targetS = Math.floor((ratio * maxMs) / 1000);
+          const maxS = Math.floor(maxMs / 1000);
+          const fmt = (sec) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+          timeDisplay.textContent = `${fmt(targetS)} / ${fmt(maxS)}`;
+        }
+      });
+
       const doSeek = async (val) => {
         const ratio = Math.max(0.0, Math.min(1.0, parseFloat(val) / 100.0));
         scrubber.blur();
         try {
-          await API.playbackSeek(null, ratio);
+          await submitPlaybackSeek(null, ratio);
         } catch (e) {
           this.showToast(`Seek error: ${e.message}`, 'error');
         } finally {
-          setTimeout(() => { this._isDraggingScrubber = false; }, 350);
+          setTimeout(() => { this._isDraggingScrubber = false; }, 250);
         }
       };
 
+      // Fire once on final value commit instead of duplicate mouseup + change requests
       scrubber.addEventListener('change', (e) => {
-        doSeek(e.target.value);
-      });
-      scrubber.addEventListener('mouseup', (e) => {
-        doSeek(e.target.value);
-      });
-      scrubber.addEventListener('touchend', (e) => {
         doSeek(e.target.value);
       });
     }
@@ -636,7 +661,7 @@ class SurveillanceApp {
       btnRestart.addEventListener('click', async () => {
         btnRestart.blur();
         try {
-          await API.playbackSeek(0.0, 0.0);
+          await submitPlaybackSeek(0.0, 0.0);
           if (scrubber) scrubber.value = 0;
           this.showToast('Rewound to start (00:00)', 'info');
         } catch (e) {
@@ -650,10 +675,11 @@ class SurveillanceApp {
       btnBack10.addEventListener('click', async () => {
         btnBack10.blur();
         try {
-          const st = await API.getStatus();
-          const curr = (st && st.playback) ? (st.playback.current_time_ms || 0.0) : 0.0;
+          const curr = (this.currentStatus && this.currentStatus.playback)
+            ? (this.currentStatus.playback.current_time_ms || 0.0)
+            : ((await API.getStatus())?.playback?.current_time_ms || 0.0);
           const targetMs = Math.max(0.0, curr - 10000.0);
-          await API.playbackSeek(targetMs, null);
+          await submitPlaybackSeek(targetMs, null);
           this.showToast('Rewound -10s', 'info');
         } catch (e) {
           this.showToast(`Seek error: ${e.message}`, 'error');
@@ -666,11 +692,13 @@ class SurveillanceApp {
       btnFwd10.addEventListener('click', async () => {
         btnFwd10.blur();
         try {
-          const st = await API.getStatus();
-          const curr = (st && st.playback) ? (st.playback.current_time_ms || 0.0) : 0.0;
-          const maxMs = (st && st.playback) ? (st.playback.max_duration_ms || 1e9) : 1e9;
+          const pb = (this.currentStatus && this.currentStatus.playback)
+            ? this.currentStatus.playback
+            : ((await API.getStatus())?.playback || {});
+          const curr = pb.current_time_ms || 0.0;
+          const maxMs = pb.max_duration_ms || 1e9;
           const targetMs = Math.min(maxMs, curr + 10000.0);
-          await API.playbackSeek(targetMs, null);
+          await submitPlaybackSeek(targetMs, null);
           this.showToast('Forward +10s', 'info');
         } catch (e) {
           this.showToast(`Seek error: ${e.message}`, 'error');
@@ -746,7 +774,6 @@ class SurveillanceApp {
 
       try {
         await API.restartCameras();
-        await new Promise((r) => setTimeout(r, 300));
         await this.loadLiveMatrix();
 
         this.showToast('All camera streams restarted successfully', 'success');
@@ -1859,7 +1886,7 @@ class SurveillanceApp {
               ? `${API.baseUrl}/api/camera/${encodeURIComponent(cam.camera_id)}/stream?t=${Date.now()}`
               : `${API.baseUrl}/api/camera/${encodeURIComponent(cam.camera_id)}/frame.jpg?t=${Date.now()}`;
           }
-        }, 2000);
+        }, 500);
         img.dataset.reconnectTimer = String(timerId);
       };
 

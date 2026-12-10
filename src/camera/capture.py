@@ -233,9 +233,9 @@ class OpenCVCamera(BaseCamera):
                     src = int(src)
 
                 if isinstance(src, int) and sys.platform.startswith("win"):
-                    self._cap = cv2.VideoCapture(src, cv2.CAP_MSMF)
+                    self._cap = cv2.VideoCapture(src, cv2.CAP_DSHOW)
                     if not self._cap or not self._cap.isOpened():
-                        self._cap = cv2.VideoCapture(src, cv2.CAP_DSHOW)
+                        self._cap = cv2.VideoCapture(src, cv2.CAP_MSMF)
                     if not self._cap or not self._cap.isOpened():
                         self._cap = cv2.VideoCapture(src)
                 else:
@@ -303,7 +303,7 @@ class OpenCVCamera(BaseCamera):
         thread = self._thread
         self._thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=1.5)
+            thread.join(timeout=0.6)
 
         with self._lock:
             self._latest_frame = None

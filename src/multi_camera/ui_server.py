@@ -849,8 +849,13 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
 
                     try:
                         last_frame_id = None
+                        placeholder_sent = False
                         last_changed_time = time.time()
                         placeholder_bytes: Optional[bytes] = None
+                        wait_fn = getattr(self.runtime_pipeline, "wait_for_camera_frame", None) if self.runtime_pipeline is not None else None
+                        frame_cond = getattr(self.runtime_pipeline, "_frame_cond", None) if self.runtime_pipeline is not None else None
+                        can_cond_wait = callable(wait_fn) and isinstance(frame_cond, threading.Condition)
+
                         while not _SHUTDOWN_EVENT.is_set() and (self.runtime_pipeline is None or getattr(self.runtime_pipeline, "is_running", True)):
                             if self.runtime_pipeline is not None:
                                 has_cam_fn = getattr(self.runtime_pipeline, "has_camera", None)
@@ -865,12 +870,10 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                             if self.runtime_pipeline is not None:
                                 frame_seq = getattr(self.runtime_pipeline, "get_camera_frame_seq", lambda c: None)(cam_id)
                             is_stale = (time.time() - last_changed_time > 2.0)
-                            
+
                             # Skip encoding and streaming if the frame hasn't changed and is not stale
                             if frame_seq is not None and last_frame_id == frame_seq and not is_stale:
-                                wait_fn = getattr(self.runtime_pipeline, "wait_for_camera_frame", None)
-                                frame_cond = getattr(self.runtime_pipeline, "_frame_cond", None) if self.runtime_pipeline is not None else None
-                                if callable(wait_fn) and isinstance(frame_cond, threading.Condition):
+                                if can_cond_wait:
                                     wait_fn(cam_id, last_frame_id, timeout=0.4)
                                 else:
                                     time.sleep(0.025)
@@ -881,9 +884,12 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
 
                             if frame_bytes is None:
                                 is_placeholder = True
-                                # If placeholder already sent recently, don't spam the socket
-                                if last_frame_id == "placeholder" and not is_stale:
-                                    time.sleep(0.5)
+                                # Do not spin or blind-sleep for 500ms if placeholder already sent; wake on _frame_cond immediately
+                                if placeholder_sent and not is_stale:
+                                    if can_cond_wait:
+                                        wait_fn(cam_id, frame_seq, timeout=0.4)
+                                    else:
+                                        time.sleep(0.05)
                                     continue
 
                                 if placeholder_bytes is None and cv2 is not None and np is not None:
@@ -897,18 +903,22 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                                 frame_bytes = placeholder_bytes
 
                             if frame_bytes is not None:
-                                # Staleness detection: using sequence number or length fallback
-                                current_id = frame_seq if frame_seq is not None else ("placeholder" if is_placeholder else len(frame_bytes))
-                                if current_id != last_frame_id:
-                                    last_frame_id = current_id
+                                current_id = frame_seq if (frame_seq is not None and not is_placeholder) else ("placeholder" if is_placeholder else len(frame_bytes))
+                                if is_placeholder:
+                                    placeholder_sent = True
                                     last_changed_time = time.time()
-                                elif frame_seq is not None and (time.time() - last_changed_time > 5.0):
-                                    pipeline_running = getattr(self.runtime_pipeline, "is_running", True) if self.runtime_pipeline else True
-                                    if cv2 is not None and np is not None and not pipeline_running:
-                                        blank = np.zeros((360, 640, 3), dtype=np.uint8)
-                                        cv2.putText(blank, f"STALE - RECONNECTING [{cam_id}]", (120, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv2.LINE_AA)
-                                        _, buf = cv2.imencode(".jpg", blank, [cv2.IMWRITE_JPEG_QUALITY, 50])
-                                        frame_bytes = buf.tobytes()
+                                else:
+                                    placeholder_sent = False
+                                    if current_id != last_frame_id:
+                                        last_frame_id = current_id
+                                        last_changed_time = time.time()
+                                    elif frame_seq is not None and (time.time() - last_changed_time > 5.0):
+                                        pipeline_running = getattr(self.runtime_pipeline, "is_running", True) if self.runtime_pipeline else True
+                                        if cv2 is not None and np is not None and not pipeline_running:
+                                            blank = np.zeros((360, 640, 3), dtype=np.uint8)
+                                            cv2.putText(blank, f"STALE - RECONNECTING [{cam_id}]", (120, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv2.LINE_AA)
+                                            _, buf = cv2.imencode(".jpg", blank, [cv2.IMWRITE_JPEG_QUALITY, 50])
+                                            frame_bytes = buf.tobytes()
 
                                 header = (
                                     b"--frame\r\n"
@@ -917,11 +927,12 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                                 )
                                 self.wfile.write(header + frame_bytes + b"\r\n")
                                 self.wfile.flush()
-                            
-                            # Only throttle idle placeholders or sequence-less fallback frames;
-                            # sequenced pipeline frames wake directly on _frame_cond above.
+
                             if is_placeholder:
-                                time.sleep(0.5)
+                                if can_cond_wait:
+                                    wait_fn(cam_id, frame_seq, timeout=0.4)
+                                else:
+                                    time.sleep(0.05)
                             elif frame_seq is None:
                                 time.sleep(0.03)
 
@@ -1522,17 +1533,32 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             return
 
         elif path == "/api/cameras/restart":
-            logger.info(f"[LIVE MATRIX] [POST /api/cameras/restart] Hardware camera restart requested from {self.address_string()}")
+            logger.info(f"[LIVE MATRIX] [POST /api/cameras/restart] Camera restart requested from {self.address_string()}")
             if self.runtime_pipeline is not None:
-                # Reload graph file if present so newly saved or enabled cameras are picked up
+                # Reload graph file only if its definition changed; avoid tearing down and rebuilding twice
+                graph_updated = False
                 if self.graph_file.is_file():
                     try:
                         with self.graph_lock:
                             fresh_graph = CameraGraph.load(self.graph_file)
-                        self.runtime_pipeline.update_graph(fresh_graph)
+                        current_graph = getattr(self.runtime_pipeline, "graph", None)
+                        if current_graph is None or fresh_graph.to_dict() != current_graph.to_dict():
+                            self.runtime_pipeline.update_graph(fresh_graph)
+                            graph_updated = True
                     except Exception as e:
                         logger.warning(f"[LIVE MATRIX] Could not reload graph before restart: {e}")
-                self.runtime_pipeline.restart_cameras()
+                if graph_updated:
+                    # Ensure file playback resets cleanly to start if graph was reloaded
+                    pc = getattr(self.runtime_pipeline, "playback_controller", None)
+                    if pc is not None:
+                        seek_fn = getattr(self.runtime_pipeline, "seek_playback", None)
+                        if callable(seek_fn):
+                            seek_fn(0.0)
+                        else:
+                            pc.seek(0.0)
+                        pc.play()
+                else:
+                    self.runtime_pipeline.restart_cameras()
                 cards = self.runtime_pipeline.get_all_camera_cards()
                 logger.info(f"[LIVE MATRIX] All cameras restarted. Active workers: {len(self.runtime_pipeline._workers)}, cards: {len(cards)}")
                 self._send_json({
@@ -1779,8 +1805,13 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError):
                     self._send_json({"success": False, "error": "Invalid seek position"}, status=HTTPStatus.BAD_REQUEST)
                     return
-                pc.seek(time_ms)
-                self._send_json({"success": True, "current_time_ms": pc.current_time_ms})
+                seek_fn = getattr(self.runtime_pipeline, "seek_playback", None)
+                if callable(seek_fn):
+                    actual_ms = seek_fn(time_ms)
+                else:
+                    pc.seek(time_ms)
+                    actual_ms = pc.current_time_ms
+                self._send_json({"success": True, "current_time_ms": actual_ms})
             else:
                 self._send_json({"success": False, "error": "Playback controller not found"}, status=HTTPStatus.BAD_REQUEST)
             return

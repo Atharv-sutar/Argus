@@ -224,3 +224,264 @@ def test_pipeline_stream_viewer_registration_and_lazy_jpeg() -> None:
     assert pipeline._stream_viewers["cam_0"] == 1
     pipeline.unregister_stream_viewer("cam_0")
     assert "cam_0" not in pipeline._stream_viewers
+
+
+def test_video_file_camera_single_pass_seek_vfr_clamp_and_prefetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """VideoFileCamera should use single-pass POS_FRAMES seek, clamp VFR EOFs, and stage preview frames."""
+    import cv2
+    from src.camera.video_file import VideoFileCamera
+
+    set_calls = []
+    fake_frame = np.full((64, 64, 3), 77, dtype=np.uint8)
+
+    class FakeCap:
+        def __init__(self) -> None:
+            self.pos_frame = 0
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop: int) -> float:
+            if prop == cv2.CAP_PROP_FPS:
+                return 25.0
+            if prop == cv2.CAP_PROP_FRAME_COUNT:
+                return 2000.0  # reported longer than actual VFR frames (1720)
+            if prop == cv2.CAP_PROP_FOURCC:
+                return float(cv2.VideoWriter_fourcc(*"IV50"))
+            if prop == cv2.CAP_PROP_POS_MSEC:
+                return float(self.pos_frame) * 40.0
+            return 0.0
+
+        def set(self, prop: int, val: float) -> bool:
+            set_calls.append((prop, val))
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                self.pos_frame = int(val)
+            return True
+
+        def read(self):
+            if self.pos_frame >= 1720:
+                return False, None
+            return True, fake_frame
+
+        def grab(self) -> bool:
+            self.pos_frame += 1
+            return self.pos_frame < 1720
+
+        def release(self) -> None:
+            pass
+
+    fake_cap = FakeCap()
+    monkeypatch.setattr("src.camera.video_file._open_cv_video_capture", lambda p: fake_cap)
+
+    cam = VideoFileCamera("dummy_epfl.avi")
+    # Seek to 95% (76000ms -> frame 1900 >= 1720): must clamp instead of returning False,
+    # and must never emit CAP_PROP_POS_MSEC set() calls.
+    ok = cam.seek(76000.0)
+    assert ok is True
+    assert all(prop == cv2.CAP_PROP_POS_FRAMES for prop, _ in set_calls)
+    assert cam.peek_prefetched_frame() is fake_frame
+
+    # Next read() serves staged seek frame immediately without double decode
+    read_ok, frame, ts_ms = cam.read()
+    assert read_ok is True
+    assert frame is fake_frame
+    assert ts_ms > 0.0
+
+
+def test_playback_controller_parallel_seek_and_speed_sync() -> None:
+    """PlaybackController seeks cameras concurrently and propagates playback speed multiplier."""
+    import threading
+    import time
+    from src.playback.controller import PlaybackController
+
+    seek_threads = set()
+    lock = threading.Lock()
+
+    class MockVideoCam:
+        duration_ms = 20000.0
+        speed_multiplier = 1.0
+
+        def seek(self, ms: float) -> bool:
+            with lock:
+                seek_threads.add(threading.get_ident())
+            time.sleep(0.02)
+            return True
+
+        def release(self) -> None:
+            pass
+
+    pc = PlaybackController()
+    cams = [MockVideoCam(), MockVideoCam(), MockVideoCam()]
+    for i, c in enumerate(cams):
+        pc.add_camera(f"cam_{i}", c)  # type: ignore[arg-type]
+
+    pc.set_speed(2.0)
+    assert all(c.speed_multiplier == 2.0 for c in cams)
+
+    pc.seek(12000.0)
+    assert pc.current_time_ms == 12000.0
+    assert len(seek_threads) >= 2
+
+
+def test_pipeline_seek_playback_and_fast_video_restart() -> None:
+    """seek_playback pushes preview frames while paused; restart_cameras fast-rewinds video nodes."""
+    from src.camera.capture import SyntheticCamera
+    from src.core.config import AppConfig
+    from src.core.multi_camera_types import CameraNodeConfig, SourceType
+    from src.multi_camera.camera_graph import CameraGraph
+    from src.playback.controller import PlaybackController
+
+    class SeekableSynthetic(SyntheticCamera):
+        duration_ms = 10000.0
+        speed_multiplier = 1.0
+
+        def __init__(self) -> None:
+            super().__init__(width=96, height=64, fps=10)
+            self._staged = None
+
+        def seek(self, ms: float) -> bool:
+            self._frame_count = int((ms / 1000.0) * self.fps)
+            _, frame, _ = self.read()
+            self._staged = frame
+            return True
+
+        def peek_prefetched_frame(self):
+            return self._staged
+
+        def prefetch_first_frame(self):
+            if self._staged is None:
+                _, frame, _ = self.read()
+                self._staged = frame
+            return self._staged
+
+    pc = PlaybackController()
+    cams = {}
+
+    def cam_factory(cfg):
+        c = SeekableSynthetic()
+        cams[cfg.camera_id] = c
+        pc.add_camera(cfg.camera_id, c)  # type: ignore[arg-type]
+        return c
+
+    graph = CameraGraph()
+    graph.add_node(CameraNodeConfig(camera_id="vid_0", name="Vid 0", source="v0.avi", source_type=SourceType.VIDEO_FILE))
+    graph.add_node(CameraNodeConfig(camera_id="vid_1", name="Vid 1", source="v1.avi", source_type=SourceType.VIDEO_FILE))
+
+    cfg = AppConfig()
+    cfg.recording.enabled = False
+    pipe = MultiCameraPipeline(
+        graph=graph,
+        config=cfg,
+        camera_factory=cam_factory,
+        playback_controller=pc,
+    )
+    try:
+        # Wait briefly for async init workers
+        pipe._init_workers_parallel(["vid_0", "vid_1"])
+        pc.pause()
+
+        landed_ms = pipe.seek_playback(5000.0)
+        assert landed_ms == 5000.0
+        assert pipe._nodes["vid_0"].last_frame is not None
+        assert pipe._nodes["vid_1"].last_frame is not None
+
+        orig_release = pipe.release_all_cameras
+        rel_calls = []
+        pipe.release_all_cameras = lambda: rel_calls.append(True)  # type: ignore[method-assign]
+        pipe.restart_cameras()
+        pipe.release_all_cameras = orig_release  # type: ignore[method-assign]
+        assert rel_calls == []
+        assert pc.current_time_ms == 0.0
+        assert pc.is_playing is True
+    finally:
+        pipe.stop()
+
+
+def test_ui_server_restart_avoids_duplicate_teardown_and_seek_uses_seek_playback(tmp_path: Path) -> None:
+    """POST /api/cameras/restart avoids redundant update_graph teardown; /api/playback/seek invokes seek_playback."""
+    import json
+    from io import BytesIO
+    from src.core.multi_camera_types import CameraNodeConfig, SourceType
+    from src.multi_camera.camera_graph import CameraGraph
+    from src.multi_camera.ui_server import MappingAPIHandler
+
+    graph = CameraGraph()
+    graph.add_node(CameraNodeConfig(camera_id="cam_0", name="Cam 0", source="synthetic", source_type=SourceType.SYNTHETIC))
+    graph_file = tmp_path / "camera_graph.json"
+    graph.save(str(graph_file))
+
+    calls = {"update": 0, "restart": 0, "seek_playback": []}
+
+    class DummyPlayback:
+        current_time_ms = 0.0
+        max_duration_ms = 10000.0
+
+        def seek(self, ms: float) -> None:
+            self.current_time_ms = ms
+
+    class DummyPipeline:
+        active_camera_id = "cam_0"
+        _workers = {"cam_0": object()}
+        playback_controller = DummyPlayback()
+
+        def __init__(self) -> None:
+            self.graph = graph
+
+        def update_graph(self, g) -> None:
+            calls["update"] += 1
+
+        def restart_cameras(self) -> None:
+            calls["restart"] += 1
+
+        def get_all_camera_cards(self):
+            return []
+
+        def seek_playback(self, ms: float) -> float:
+            calls["seek_playback"].append(ms)
+            self.playback_controller.current_time_ms = ms
+            return ms
+
+    class MockSocket:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+            self.output = BytesIO()
+
+        def makefile(self, mode: str, bufsize: int = -1):
+            return BytesIO(self.data) if "r" in mode else self.output
+
+        def sendall(self, data: bytes) -> None:
+            self.output.write(data)
+
+        def send(self, data: bytes) -> int:
+            self.output.write(data)
+            return len(data)
+
+    MappingAPIHandler.graph_file = graph_file
+    MappingAPIHandler.runtime_pipeline = DummyPipeline()
+    try:
+        req_restart = (
+            b"POST /api/cameras/restart HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 2\r\n\r\n{}"
+        )
+        sock1 = MockSocket(req_restart)
+        MappingAPIHandler(sock1, ("127.0.0.1", 12345), None)
+        assert b"200 OK" in sock1.output.getvalue()
+        assert calls["update"] == 0
+        assert calls["restart"] == 1
+
+        seek_payload = json.dumps({"ratio": 0.5}).encode("utf-8")
+        req_seek = (
+            b"POST /api/playback/seek HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(seek_payload)).encode("ascii") + b"\r\n\r\n" + seek_payload
+        )
+        sock2 = MockSocket(req_seek)
+        MappingAPIHandler(sock2, ("127.0.0.1", 12346), None)
+        assert b"200 OK" in sock2.output.getvalue()
+        assert calls["seek_playback"] == [5000.0]
+    finally:
+        MappingAPIHandler.runtime_pipeline = None
+

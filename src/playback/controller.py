@@ -6,6 +6,7 @@ UNUSED:
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import threading
 import time
@@ -83,8 +84,27 @@ class PlaybackController:
         """Adds a camera to be managed by the controller."""
         with self._lock:
             self.cameras[camera_id] = camera
+            if hasattr(camera, "speed_multiplier"):
+                camera.speed_multiplier = self.playback_speed
             if camera.duration_ms > self.max_duration_ms:
                 self.max_duration_ms = camera.duration_ms
+
+    def _seek_all_locked(self, target_ms: float) -> None:
+        """Seek every managed video camera in parallel (caller holds self._lock)."""
+        cams = list(self.cameras.values())
+        if not cams:
+            return
+        if len(cams) == 1:
+            cams[0].seek(target_ms)
+            return
+        max_workers = min(8, len(cams))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="VideoSeek") as ex:
+            futures = [ex.submit(cam.seek, target_ms) for cam in cams]
+            for fut in futures:
+                try:
+                    fut.result()
+                except Exception as e:
+                    logger.debug(f"Parallel camera seek error: {e}")
 
     def play(self) -> None:
         """Starts or resumes playback."""
@@ -93,8 +113,7 @@ class PlaybackController:
                 # If already at end of video, automatically restart from beginning
                 if self.max_duration_ms > 0 and self.current_time_ms >= (self.max_duration_ms - 50.0):
                     self.current_time_ms = 0.0
-                    for cam in self.cameras.values():
-                        cam.seek(0.0)
+                    self._seek_all_locked(0.0)
                 self.is_playing = True
                 self._last_tick_time = time.time()
                 logger.info("Playback started.")
@@ -115,27 +134,29 @@ class PlaybackController:
             else:
                 if self.max_duration_ms > 0 and self.current_time_ms >= (self.max_duration_ms - 50.0):
                     self.current_time_ms = 0.0
-                    for cam in self.cameras.values():
-                        cam.seek(0.0)
+                    self._seek_all_locked(0.0)
                 self.is_playing = True
                 self._last_tick_time = time.time()
                 logger.info("Playback resumed.")
 
     def seek(self, timestamp_ms: float) -> None:
-        """Seeks all cameras to a specific timestamp."""
+        """Seeks all cameras to a specific timestamp concurrently."""
         with self._lock:
+            self._last_tick_time = time.time()
             max_d = self.max_duration_ms if self.max_duration_ms > 0 else 1e9
             target_ms = max(0.0, min(timestamp_ms, max_d))
             self.current_time_ms = target_ms
             logger.info(f"Seeked to {self.current_time_ms:.1f}ms.")
-            for cam in self.cameras.values():
-                cam.seek(self.current_time_ms)
+            self._seek_all_locked(self.current_time_ms)
             self._last_tick_time = time.time()
 
     def set_speed(self, speed: float) -> None:
         """Sets the playback speed multiplier."""
         with self._lock:
             self.playback_speed = max(0.1, speed)
+            for cam in self.cameras.values():
+                if hasattr(cam, "speed_multiplier"):
+                    cam.speed_multiplier = self.playback_speed
             if self.is_playing:
                 self._last_tick_time = time.time()
             logger.info(f"Playback speed set to {self.playback_speed}x.")
@@ -155,8 +176,7 @@ class PlaybackController:
                 for start_ms, end_ms in self.skip_zones:
                     if start_ms <= self.current_time_ms < end_ms:
                         self.current_time_ms = end_ms
-                        for cam in self.cameras.values():
-                            cam.seek(self.current_time_ms)
+                        self._seek_all_locked(self.current_time_ms)
                         break
 
             now = time.time()

@@ -390,10 +390,11 @@ class MultiCameraPipeline:
                 fps=self.config.camera.fps,
             )
         if node_cfg.source_type == SourceType.VIDEO_FILE or str(node_cfg.source).lower().endswith(('.mp4', '.avi', '.mkv')):
-            if self.playback_controller is None:
-                from src.playback.controller import PlaybackController
-                self.playback_controller = PlaybackController()
-                self.playback_controller.set_config(self.config)
+            with self._worker_lock:
+                if self.playback_controller is None:
+                    from src.playback.controller import PlaybackController
+                    self.playback_controller = PlaybackController()
+                    self.playback_controller.set_config(self.config)
             cam = VideoFileCamera(file_path=str(node_cfg.source))
             self.playback_controller.add_camera(node_cfg.camera_id, cam)
             return cam
@@ -2950,11 +2951,136 @@ class MultiCameraPipeline:
         finally:
             self.stop()
 
+    def _stop_workers_list(self, workers_list: List[Tuple[str, CameraWorker]]) -> None:
+        """Stop multiple CameraWorkers in parallel so hardware camera releases never stack serially."""
+        if not workers_list:
+            return
+        if len(workers_list) == 1:
+            cid, worker = workers_list[0]
+            try:
+                worker.stop()
+            except Exception as e:
+                logger.debug(f"Error stopping worker '{cid}': {e}")
+            return
+
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            try:
+                futures = [executor.submit(worker.stop) for _, worker in workers_list]
+                for fut in futures:
+                    try:
+                        fut.result()
+                    except Exception as e:
+                        logger.debug(f"Parallel worker stop error: {e}")
+                return
+            except RuntimeError:
+                pass
+        for cid, worker in workers_list:
+            try:
+                worker.stop()
+            except Exception as e:
+                logger.debug(f"Error stopping worker '{cid}': {e}")
+
+    def _init_workers_parallel(self, cids: List[str]) -> Dict[str, CameraWorker]:
+        """Initialize multiple enabled CameraWorkers concurrently so multi-camera loads scale ~1x."""
+        initialized: Dict[str, CameraWorker] = {}
+        if not cids:
+            return initialized
+        if len(cids) == 1:
+            w = self._get_or_create_worker(cids[0])
+            if w is not None:
+                initialized[cids[0]] = w
+            return initialized
+
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            try:
+                fut_map = {executor.submit(self._get_or_create_worker, cid): cid for cid in cids}
+                for fut, cid in fut_map.items():
+                    try:
+                        w = fut.result()
+                        if w is not None:
+                            initialized[cid] = w
+                    except Exception as e:
+                        logger.warning(f"[MULTI-CAM] Parallel worker init error for '{cid}': {e}")
+                return initialized
+            except RuntimeError:
+                pass
+        for cid in cids:
+            w = self._get_or_create_worker(cid)
+            if w is not None:
+                initialized[cid] = w
+        return initialized
+
+    def _push_preview_frames(
+        self,
+        worker_map: Optional[Dict[str, CameraWorker]] = None,
+        node_map: Optional[Dict[str, CameraNode]] = None,
+    ) -> None:
+        """Stage initial/seek video frames into node buffers & stream cache so UI renders immediately."""
+        w_items = list((worker_map if worker_map is not None else self._workers).items())
+        n_map = node_map if node_map is not None else self._nodes
+        if not w_items:
+            return
+
+        stream_viewers = getattr(self, "_stream_viewers", None) or {}
+        staged: Dict[str, Tuple[np.ndarray, Optional[bytes]]] = {}
+        for cid, worker in w_items:
+            cam = getattr(worker, "camera", None)
+            if cam is None:
+                continue
+            frame = None
+            if hasattr(cam, "peek_prefetched_frame"):
+                frame = cam.peek_prefetched_frame()
+            if frame is None and hasattr(cam, "prefetch_first_frame"):
+                frame = cam.prefetch_first_frame()
+            if frame is None:
+                continue
+
+            worker._last_frame = frame
+            ann_frame = frame
+            if hasattr(worker, "annotate"):
+                try:
+                    ann_frame = worker.annotate(frame, TrackResult(tracks=[]), None, candidate_similarities={})
+                except Exception:
+                    ann_frame = frame
+            jpeg_buf = self._encode_stream_jpeg(ann_frame, quality=60) if stream_viewers.get(cid, 0) > 0 else None
+            staged[cid] = (ann_frame, jpeg_buf)
+
+        if not staged:
+            return
+
+        frame_cond, frame_seqs = self._ensure_frame_sync()
+        with frame_cond:
+            for cid, (ann_frame, jpeg_buf) in staged.items():
+                node = n_map.get(cid)
+                if node is not None:
+                    node.last_frame = ann_frame
+                if jpeg_buf is not None:
+                    self._latest_jpegs[cid] = jpeg_buf
+                else:
+                    self._latest_jpegs.pop(cid, None)
+                frame_seqs[cid] = frame_seqs.get(cid, 0) + 1
+            frame_cond.notify_all()
+
+    def seek_playback(self, timestamp_ms: float) -> float:
+        """Seek playback timeline and immediately refresh UI frames even if paused."""
+        pc = getattr(self, "playback_controller", None)
+        if pc is None:
+            return 0.0
+        pc.seek(timestamp_ms)
+        workers_snapshot = dict(self._workers)
+        for worker in workers_snapshot.values():
+            worker._last_track_result = None
+            worker._last_frame_time = 0.0
+        self._push_preview_frames(workers_snapshot)
+        return float(pc.current_time_ms)
+
     def update_graph(self, new_graph: CameraGraph) -> None:
         """
         Dynamically updates the camera topology graph at runtime.
-        Synchronizes camera nodes, spawns workers for newly added cameras,
-        and cleanly releases workers for removed cameras in a thread-safe manner.
+        Synchronizes camera nodes, stops removed/changed workers in parallel, spawns new workers
+        concurrently, and stages immediate preview frames for video sources.
         """
         self._is_paused = True
         try:
@@ -2972,13 +3098,14 @@ class MultiCameraPipeline:
                     for cid, node in self._nodes.items()
                     if node.config.source_type == SourceType.VIDEO_FILE
                 }
-                
+
                 # Build temporary dicts for atomic swap
                 new_workers = dict(self._workers)
                 new_nodes = dict(self._nodes)
                 new_annotators = dict(self._annotators)
 
-                # 1. Stop and remove workers & nodes for cameras no longer in graph
+                # 1. Detach removed workers first and stop them in parallel
+                removed_workers: List[Tuple[str, CameraWorker]] = []
                 for old_id in list(new_workers.keys()):
                     if old_id not in all_new_ids:
                         logger.info(f"[MULTI-CAM] Releasing removed camera worker '{old_id}'")
@@ -2988,10 +3115,7 @@ class MultiCameraPipeline:
                             self.playback_controller.cameras.pop(old_id, None)
                         worker = new_workers.pop(old_id, None)
                         if worker is not None:
-                            try:
-                                worker.stop()
-                            except Exception as e:
-                                logger.debug(f"Error stopping worker '{old_id}': {e}")
+                            removed_workers.append((old_id, worker))
 
                 for old_id in list(new_nodes.keys()):
                     if old_id not in all_new_ids:
@@ -3000,27 +3124,56 @@ class MultiCameraPipeline:
                         with self._frame_lock:
                             self._latest_jpegs.pop(old_id, None)
 
-                # 2. Sync nodes and update configs for existing or newly added cameras
-                for cid in all_new_ids:
+                # 2. Sync nodes and detect source-changed/disabled existing workers to replace
+                cids_to_init: List[str] = []
+                for cid in sorted(all_new_ids):
                     node_cfg = new_graph.get_node(cid)
                     if not node_cfg:
                         continue
+                    if cid in new_nodes:
+                        old_cfg = new_nodes[cid].config
+                        source_changed = (
+                            str(old_cfg.source) != str(node_cfg.source)
+                            or old_cfg.source_type != node_cfg.source_type
+                        )
+                        if (source_changed or not node_cfg.enabled) and cid in new_workers:
+                            w = new_workers.pop(cid, None)
+                            if w is not None:
+                                if getattr(self, "recording_manager", None):
+                                    self.recording_manager.stop_camera_recording(cid)
+                                if getattr(self, "playback_controller", None):
+                                    self.playback_controller.cameras.pop(cid, None)
+                                removed_workers.append((cid, w))
+                            with self._frame_lock:
+                                self._latest_jpegs.pop(cid, None)
+                            with self._worker_lock:
+                                self._failed_worker_times.pop(cid, None)
+                        new_nodes[cid].config = node_cfg
+                        if not node_cfg.enabled:
+                            new_nodes[cid].mark_disabled()
+                        elif new_nodes[cid].status == CameraStatus.DISABLED:
+                            new_nodes[cid].mark_offline()
+                    else:
+                        node = CameraNode(node_cfg)
+                        if not node_cfg.enabled:
+                            node.mark_disabled()
+                        new_nodes[cid] = node
+                        new_annotators[cid] = FrameAnnotator(
+                            draw_fps=self.config.visualization.draw_fps,
+                            draw_boxes=self.config.visualization.draw_boxes,
+                            draw_ids=self.config.visualization.draw_ids,
+                            box_thickness=self.config.visualization.box_thickness,
+                            font_scale=self.config.visualization.font_scale,
+                        )
 
-                    self._apply_node_config_update(
-                        cid, node_cfg, new_nodes, new_workers, new_annotators
-                    )
-
-                    # Create workers for enabled cameras
                     if node_cfg.enabled and cid not in new_workers:
-                        # We temporarily assign to self._nodes so _get_or_create_worker works
-                        # A better design would be to instantiate worker directly, but for minimal change:
                         self._nodes[cid] = new_nodes[cid]
-                        worker = self._get_or_create_worker(cid)
-                        if worker:
-                            new_workers[cid] = worker
+                        self._annotators[cid] = new_annotators[cid]
+                        cids_to_init.append(cid)
 
-                # Keep PlaybackController aligned with active graph sources so switching
-                # from paused/ended recorded videos back to live feeds resumes streaming.
+                # Stop old/changed workers concurrently so slow webcams release in parallel
+                self._stop_workers_list(removed_workers)
+
                 has_video_sources = any(
                     cfg.enabled and (
                         cfg.source_type == SourceType.VIDEO_FILE
@@ -3029,6 +3182,16 @@ class MultiCameraPipeline:
                     for cfg in (new_graph.get_node(cid) for cid in all_new_ids)
                     if cfg is not None
                 )
+                if has_video_sources and getattr(self, "playback_controller", None) is None:
+                    from src.playback.controller import PlaybackController
+                    self.playback_controller = PlaybackController()
+                    self.playback_controller.set_config(self.config)
+
+                if cids_to_init:
+                    new_workers.update(self._init_workers_parallel(cids_to_init))
+
+                # Keep PlaybackController aligned with active graph sources so switching
+                # from paused/ended recorded videos back to live feeds resumes streaming.
                 if not has_video_sources:
                     if getattr(self, "playback_controller", None) is not None:
                         try:
@@ -3067,7 +3230,7 @@ class MultiCameraPipeline:
                         logger.info(f"[MULTI-CAM] Active camera reassigned to '{self._active_camera_id}'")
                     else:
                         logger.info("[MULTI-CAM] No active camera remaining in graph.")
-                
+
                 # Atomic swap of dictionaries
                 self._workers = new_workers
                 self._nodes = new_nodes
@@ -3078,45 +3241,87 @@ class MultiCameraPipeline:
                         if old_id not in all_new_ids:
                             frame_seqs.pop(old_id, None)
                     frame_cond.notify_all()
+
+                # Push initial video frames immediately so UI exits placeholder without waiting for GPU warmup
+                if has_video_sources:
+                    self._push_preview_frames(new_workers, new_nodes)
         finally:
             self._is_paused = False
 
     def release_all_cameras(self) -> None:
-        """Safely stops and releases all active camera capture handles."""
+        """Safely stops and releases all active camera capture handles in parallel."""
         logger.info("[MULTI-CAM] Releasing all camera capture handles...")
         if getattr(self, "recording_manager", None):
             for cid in list(self._workers.keys()):
                 self.recording_manager.stop_camera_recording(cid)
+
         frame_cond, _ = self._ensure_frame_sync()
         with frame_cond:
-            for cid, worker in list(self._workers.items()):
-                try:
-                    worker.stop()
-                except Exception as e:
-                    logger.debug(f"Error stopping worker '{cid}': {e}")
+            workers_to_stop = list(self._workers.items())
             self._workers.clear()
             self._latest_jpegs.clear()
             for node in self._nodes.values():
                 node.last_frame = None
             frame_cond.notify_all()
 
+        self._stop_workers_list(workers_to_stop)
+
         with self._worker_lock:
             self._initializing_workers.clear()
             self._failed_worker_times.clear()
 
     def restart_cameras(self) -> None:
-        """Safely shuts down all camera handles, waits for hardware release, and re-initializes enabled camera workers."""
-        logger.info("[MULTI-CAM] Executing full camera shutdown and restart sequence...")
+        """Restarts active feeds fast: seeks video feeds to start cleanly, or re-initializes hardware sources."""
+        logger.info("[MULTI-CAM] Executing camera restart sequence...")
         self._is_paused = True
         try:
             with self._pipeline_lock:
+                enabled_nodes = [
+                    (cid, self.graph.get_node(cid))
+                    for cid in sorted(self.graph.all_camera_ids())
+                ]
+                enabled_nodes = [(cid, cfg) for cid, cfg in enabled_nodes if cfg is not None and cfg.enabled]
+                has_hardware = any(
+                    cfg.source_type not in (SourceType.VIDEO_FILE, SourceType.SYNTHETIC)
+                    for _, cfg in enabled_nodes
+                )
+
+                # Fast path for purely file-based / synthetic playback: seek back to 0 and reset trackers in <50ms
+                all_workers_open = (
+                    len(enabled_nodes) > 0
+                    and all(
+                        cid in self._workers and self._workers[cid].camera.is_opened()
+                        for cid, _ in enabled_nodes
+                    )
+                )
+                if not has_hardware and all_workers_open:
+                    self.clear_target()
+                    self.search_manager.reset()
+                    for worker in self._workers.values():
+                        worker.tracker = self._tracker_factory()
+                        worker._last_track_result = None
+                        worker._last_frame_time = 0.0
+                    if getattr(self, "playback_controller", None) is not None:
+                        self.playback_controller.seek(0.0)
+                        self.playback_controller.play()
+                    self._push_preview_frames()
+                    logger.info(f"[MULTI-CAM] Fast-restarted {len(self._workers)} video/synthetic camera(s).")
+                    return
+
                 self.release_all_cameras()
-                time.sleep(0.5)  # allow OS driver to fully release hardware locks
+                if has_hardware:
+                    time.sleep(0.25)  # allow OS USB/MSMF driver to settle only when hardware cameras exist
+                if getattr(self, "playback_controller", None) is not None:
+                    self.playback_controller.cameras.clear()
+                    self.playback_controller.current_time_ms = 0.0
                 self._sync_nodes_with_graph()
-                for cid, node in list(self._nodes.items()):
-                    if node.config.enabled:
-                        self._async_init_worker(cid)
-            logger.info(f"[MULTI-CAM] All cameras restarted. Re-initialized {len(self._workers)} camera workers.")
+                cids_to_init = [cid for cid, _ in enabled_nodes]
+                self._init_workers_parallel(cids_to_init)
+                if getattr(self, "playback_controller", None) is not None and self.playback_controller.cameras:
+                    self.playback_controller.seek(0.0)
+                    self.playback_controller.play()
+                self._push_preview_frames()
+                logger.info(f"[MULTI-CAM] All cameras restarted. Re-initialized {len(self._workers)} camera workers.")
         finally:
             self._is_paused = False
 

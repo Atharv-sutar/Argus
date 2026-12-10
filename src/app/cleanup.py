@@ -146,6 +146,19 @@ def cleanup_stale_temp_artifacts(
                 except OSError:
                     pass
 
+        seek_cache_dir = tmp_root / "argus_seek_cache"
+        if seek_cache_dir.is_dir() and not seek_cache_dir.is_symlink():
+            import time
+            stale_cutoff = time.time() - (7 * 24 * 3600)
+            for entry in seek_cache_dir.iterdir():
+                if entry.is_file() and not entry.is_symlink():
+                    try:
+                        # Always delete interrupted temp files; prune cached proxies > 7 days old
+                        if entry.name.startswith(".tmp_") or entry.stat().st_mtime < stale_cutoff:
+                            entry.unlink()
+                    except OSError:
+                        pass
+
     exp_root = Path(exports_dir)
     if exp_root.is_dir():
         resolved_root = exp_root.resolve()
