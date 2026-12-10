@@ -21,11 +21,16 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 logger = logging.getLogger(__name__)
+_CUDA_DLL_PATH_CONFIGURED = False
 
 
 def setup_cuda_dll_path() -> None:
     """Configures Windows DLL search path to resolve PyTorch's CUDA and cuDNN libraries."""
+    global _CUDA_DLL_PATH_CONFIGURED
+    if _CUDA_DLL_PATH_CONFIGURED:
+        return
     if sys.platform != "win32":
+        _CUDA_DLL_PATH_CONFIGURED = True
         return
 
     try:
@@ -41,6 +46,7 @@ def setup_cuda_dll_path() -> None:
                     os.add_dll_directory(torch_lib_str)
                 except Exception:
                     pass
+        _CUDA_DLL_PATH_CONFIGURED = True
     except Exception as e:
         logger.debug("Failed to register torch CUDA DLL directory: %s", e)
 
@@ -256,7 +262,7 @@ class TensorRTInferenceSession:
         req_eng = (engine_type or "auto").lower().strip()
 
         if profile.device_type == "cuda":
-            if req_eng in ("auto", "tensorrt") and is_tensorrt_available() and "TensorrtExecutionProvider" in avail:
+            if req_eng in ("auto", "tensorrt") and profile.tensorrt_available and "TensorrtExecutionProvider" in avail:
                 providers.append(("TensorrtExecutionProvider", trt_provider_options))
             if "CUDAExecutionProvider" in avail:
                 providers.append(("CUDAExecutionProvider", cuda_provider_options))

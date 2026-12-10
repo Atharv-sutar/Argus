@@ -211,6 +211,7 @@ class MultiCameraPipeline:
         self._frame_cond: threading.Condition = threading.Condition(self._frame_lock)
         self._latest_jpegs: Dict[str, bytes] = {}
         self._frame_seqs: Dict[str, int] = {}
+        self._stream_viewers: Dict[str, int] = {}
         self._last_candidate_scores: Dict[int, float] = {}
         self._switch_consensus: Dict[int, int] = {}
         self._current_track_misses: int = 0
@@ -224,7 +225,8 @@ class MultiCameraPipeline:
         self._last_fps_frames: int = 0
         self._current_fps: float = 0.0
 
-        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=12, thread_name_prefix="CamWorker")
+        worker_threads = min(12, max(4, self.graph.node_count() * 2))
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=worker_threads, thread_name_prefix="CamWorker")
 
         # 7. Reacquisition threshold (strictly higher than match_threshold)
         self._reacquisition_threshold: float = getattr(
@@ -1301,15 +1303,23 @@ class MultiCameraPipeline:
 
         # Execute Phase 1: Parallel Acquisition
         acquired_results = {}
-        acq_futures = {self._executor.submit(_task_acquire, cid, w, role): cid for cid, w, role in tasks}
-        for future in concurrent.futures.as_completed(acq_futures):
-            cid = acq_futures[future]
+        if len(tasks) == 1:
+            cid, w, role = tasks[0]
             try:
-                acquired_results[cid] = future.result()
+                acquired_results[cid] = _task_acquire(cid, w, role)
             except Exception as e:
                 logger.error(f"[MULTI-CAM] Camera worker error on {cid}: {e}")
-                role = next((r for c, _, r in tasks if c == cid), "error")
                 acquired_results[cid] = (cid, role, None, 0.0)
+        elif tasks:
+            acq_futures = {self._executor.submit(_task_acquire, cid, w, role): cid for cid, w, role in tasks}
+            for future in concurrent.futures.as_completed(acq_futures):
+                cid = acq_futures[future]
+                try:
+                    acquired_results[cid] = future.result()
+                except Exception as e:
+                    logger.error(f"[MULTI-CAM] Camera worker error on {cid}: {e}")
+                    role = next((r for c, _, r in tasks if c == cid), "error")
+                    acquired_results[cid] = (cid, role, None, 0.0)
 
         # tracking.fix_association_cost: drop cameras whose frame did not change since the
         # last step so the tracker (Kalman predict) never sees the same frame twice.
@@ -1424,26 +1434,41 @@ class MultiCameraPipeline:
             track_res = worker.process_frame(frame, ts_ms, det_res, det_embeddings=det_embs)
             return cid, frame, ts_ms, track_res
         
-        track_futures = {}
+        track_tasks = []
         for cid, (_, role, frame, ts_ms) in acquired_results.items():
             if role in ("active", "search") and frame is not None:
                 worker = self._workers.get(cid)
                 det_res = det_map.get(cid)
                 if worker and det_res:
                     det_embs = cam_det_embeddings.get(cid)
-                    track_futures[self._executor.submit(_task_track, cid, worker, frame, ts_ms, det_res, det_embs)] = cid
-        
+                    track_tasks.append((cid, worker, frame, ts_ms, det_res, det_embs))
+
         phase1_results = {}
-        for future in concurrent.futures.as_completed(track_futures):
-            cid = track_futures[future]
+        if len(track_tasks) == 1:
+            cid, worker, frame, ts_ms, det_res, det_embs = track_tasks[0]
             try:
-                _, frame, ts_ms, track_res = future.result()
+                _, frame, ts_ms, track_res = _task_track(cid, worker, frame, ts_ms, det_res, det_embs)
                 _, role, _, _ = acquired_results[cid]
                 phase1_results[cid] = (cid, role, frame, ts_ms, track_res)
             except Exception as e:
                 logger.error(f"[MULTI-CAM] Tracking error on {cid}: {e}")
                 _, role, frame, ts_ms = acquired_results[cid]
                 phase1_results[cid] = (cid, role, frame, ts_ms, None)
+        elif track_tasks:
+            track_futures = {
+                self._executor.submit(_task_track, cid, worker, frame, ts_ms, det_res, det_embs): cid
+                for cid, worker, frame, ts_ms, det_res, det_embs in track_tasks
+            }
+            for future in concurrent.futures.as_completed(track_futures):
+                cid = track_futures[future]
+                try:
+                    _, frame, ts_ms, track_res = future.result()
+                    _, role, _, _ = acquired_results[cid]
+                    phase1_results[cid] = (cid, role, frame, ts_ms, track_res)
+                except Exception as e:
+                    logger.error(f"[MULTI-CAM] Tracking error on {cid}: {e}")
+                    _, role, frame, ts_ms = acquired_results[cid]
+                    phase1_results[cid] = (cid, role, frame, ts_ms, None)
 
         # Pass standby and empty-frame cameras directly to Phase 2 without running detection/tracking
         for cid, (_, role, frame, ts_ms) in acquired_results.items():
@@ -1758,20 +1783,29 @@ class MultiCameraPipeline:
         if candidate_recovered_cam and candidate_recovered_track:
             self._perform_handoff(candidate_recovered_cam, candidate_recovered_track, candidate_recovered_crop, candidate_recovered_emb)
 
-        # 7. Gather Phase 2 Tasks: Annotation and JPEG Compression
-        def _task_annotate_and_encode(cid: str, role: str, worker: CameraWorker, frame: np.ndarray, track_res: Optional[TrackResult], target: Optional[Target], candidate_scores: Dict[int, float]):
+        # 7. Gather Phase 2 Tasks: Annotation and Stream JPEG Compression (only for actively viewed streams)
+        stream_viewers = getattr(self, "_stream_viewers", None) or {}
+
+        def _task_annotate_and_encode(
+            cid: str,
+            role: str,
+            worker: CameraWorker,
+            frame: np.ndarray,
+            track_res: Optional[TrackResult],
+            target: Optional[Target],
+            candidate_scores: Dict[int, float],
+            encode_jpeg: bool,
+        ):
             ann_frame = frame
             if role == "active":
                 ann_frame = worker.annotate(frame, track_res or TrackResult(tracks=[]), target, candidate_similarities=candidate_scores or {})
             elif role == "search":
                 ann_frame = worker.annotate(frame, track_res or TrackResult(tracks=[]), None)
-            elif role == "standby":
-                pass # Standby doesn't need annotation
-            
-            jpeg_buf = self._encode_stream_jpeg(ann_frame, quality=60)
+
+            jpeg_buf = self._encode_stream_jpeg(ann_frame, quality=60) if encode_jpeg else None
             return cid, ann_frame, track_res, target if role == "active" else None, jpeg_buf
 
-        phase2_futures = []
+        phase2_tasks = []
         for cid, (_, role, frame, ts_ms, track_res) in phase1_results.items():
             if frame is not None:
                 worker = self._workers.get(cid)
@@ -1780,29 +1814,39 @@ class MultiCameraPipeline:
                         self._nodes[cid].last_frame = frame
                         if not self._nodes[cid].is_online:
                             self._nodes[cid].mark_online()
-                    
+
                     target_arg = self.target_manager.target if role == "active" else None
                     scores_arg = self._last_candidate_scores if role == "active" else None
-                    phase2_futures.append(self._executor.submit(_task_annotate_and_encode, cid, role, worker, frame, track_res, target_arg, scores_arg))
+                    encode_jpeg = stream_viewers.get(cid, 0) > 0
+                    phase2_tasks.append((cid, role, worker, frame, track_res, target_arg, scores_arg, encode_jpeg))
 
         # 8. Finalize Results
-        updated_jpegs = False
         frame_cond, frame_seqs = self._ensure_frame_sync()
-        for future in concurrent.futures.as_completed(phase2_futures):
+        completed_phase2 = []
+        if len(phase2_tasks) == 1:
             try:
-                cid, ann_frame, track_res, tgt, jpeg_buf = future.result()
-                if cid in self._nodes:
-                    self._nodes[cid].last_frame = ann_frame
-                results[cid] = (ann_frame, track_res, tgt)
-                if jpeg_buf:
-                    with frame_cond:
-                        self._latest_jpegs[cid] = jpeg_buf
-                        frame_seqs[cid] = frame_seqs.get(cid, 0) + 1
-                    updated_jpegs = True
+                completed_phase2.append(_task_annotate_and_encode(*phase2_tasks[0]))
             except Exception as e:
                 logger.error(f"[MULTI-CAM] Annotation/Encoding error: {e}")
-        if updated_jpegs:
+        elif phase2_tasks:
+            phase2_futures = [self._executor.submit(_task_annotate_and_encode, *task_args) for task_args in phase2_tasks]
+            for future in concurrent.futures.as_completed(phase2_futures):
+                try:
+                    completed_phase2.append(future.result())
+                except Exception as e:
+                    logger.error(f"[MULTI-CAM] Annotation/Encoding error: {e}")
+
+        if completed_phase2:
             with frame_cond:
+                for cid, ann_frame, track_res, tgt, jpeg_buf in completed_phase2:
+                    if cid in self._nodes:
+                        self._nodes[cid].last_frame = ann_frame
+                    results[cid] = (ann_frame, track_res, tgt)
+                    if jpeg_buf is not None:
+                        self._latest_jpegs[cid] = jpeg_buf
+                    else:
+                        self._latest_jpegs.pop(cid, None)
+                    frame_seqs[cid] = frame_seqs.get(cid, 0) + 1
                 frame_cond.notify_all()
 
         # 9. Feed forensic clip recorder with the active camera's annotated frame
@@ -1819,11 +1863,23 @@ class MultiCameraPipeline:
                         target.state.value if target else "UNKNOWN",
                     )
 
-        # 10. Memory Management: periodic VRAM cache trimming and garbage collection
-        if self._frame_count % 100 == 0:
-            trim_gpu_memory()
+        # 10. Memory Management: prune expired tracking maps & trim CUDA cache only under high VRAM pressure
+        if self._frame_count % 300 == 0:
+            self._prune_expired_cooldowns(now)
+            used_mb, total_mb, _ = get_gpu_memory_info()
+            if total_mb > 0.0 and (used_mb / total_mb) >= 0.85:
+                trim_gpu_memory()
 
         return results
+
+    def _prune_expired_cooldowns(self, now: float) -> None:
+        """Bound runtime cooldown/history dictionaries during long sessions."""
+        for attr in ("_rejected_handoff_cams", "_rejected_handoff_tracks", "_handoff_source_cooldowns"):
+            d = getattr(self, attr, None)
+            if d:
+                expired = [k for k, until in d.items() if now >= until]
+                for k in expired:
+                    d.pop(k, None)
 
     def _reset_state_enabled(self) -> bool:
         return bool(getattr(getattr(self.config, "fixes", None), "reset_state_on_target_change", False))
@@ -1948,6 +2004,13 @@ class MultiCameraPipeline:
             for tr in track_res.tracks:
                 if tr.track_id != current_track.track_id:
                     self._bystander_history[(self._active_camera_id, tr.track_id)] = timestamp_ms
+            if len(self._bystander_history) > 256:
+                stale_keys = [
+                    k for k, seen_ts in self._bystander_history.items()
+                    if (timestamp_ms - seen_ts) >= 60000.0
+                ]
+                for k in stale_keys:
+                    self._bystander_history.pop(k, None)
 
         # Always run ReID every frame when target is non-steady (LOST/UNCERTAIN/SEARCHING/REJECTED/LOCKED)
         is_recovery_state = target.state in (
@@ -1968,15 +2031,19 @@ class MultiCameraPipeline:
         # Detect crowd occlusion / overlap on the active target
         is_occluded = self._is_occluded(current_track, track_res.tracks, iou_threshold=0.25) if current_track is not None else False
 
+        dl = getattr(self, "decision_logger", None)
+        dl_active = bool(dl and dl.enabled)
+
         def _emit_decision_log(
             reason: str,
-            cands_list: List[Dict[str, Any]],
+            cands_builder: Any,
             auto_adds_list: List[int],
             rollbacks_list: List[int],
         ) -> None:
-            if not getattr(self, "decision_logger", None) or not self.decision_logger.enabled:
+            if not dl_active:
                 return
-            self.decision_logger.log({
+            cands_list = cands_builder() if callable(cands_builder) else cands_builder
+            dl.log({
                 "frame_number": int(track_res.frame_id) if hasattr(track_res, "frame_id") and track_res.frame_id is not None else self._frame_count,
                 "camera": self._active_camera_id or "camera_0",
                 "timestamp": float(timestamp_ms),
@@ -2010,35 +2077,38 @@ class MultiCameraPipeline:
         # Case A: On frames where ReID is NOT evaluated
         if (not should_reid and not force_reverify) or self.identity.is_empty or deferred_blur:
             follow_reason = "DEFERRED_BLUR" if deferred_blur else "FOLLOW_ID"
-            cands_summary = [
-                {
-                    "track_id": tr.track_id,
-                    "box": [round(float(c), 1) for c in tr.box.as_xyxy()],
-                    "blur_score": 100.0,
-                    "filtered": False,
-                    "filter_reason": None,
-                    "effective_sim": 0.0,
-                    "manual_sim": 0.0,
-                    "auto_sim": 0.0,
-                    "top3_gallery_indices": [],
-                }
-                for tr in track_res.tracks
-            ]
+
+            def _build_case_a_summary() -> List[Dict[str, Any]]:
+                return [
+                    {
+                        "track_id": tr.track_id,
+                        "box": [round(float(c), 1) for c in tr.box.as_xyxy()],
+                        "blur_score": 100.0,
+                        "filtered": False,
+                        "filter_reason": None,
+                        "effective_sim": 0.0,
+                        "manual_sim": 0.0,
+                        "auto_sim": 0.0,
+                        "top3_gallery_indices": [],
+                    }
+                    for tr in track_res.tracks
+                ]
+
             if current_track is not None:
                 if is_occluded:
                     self.target_manager.mark_tracking(current_track, track_res.frame_id, timestamp_ms)
                     self.target_manager.target.state = TargetState.OCCLUDED
-                    _emit_decision_log("OCCLUDED_FREEZE", cands_summary, [], [])
+                    _emit_decision_log("OCCLUDED_FREEZE", _build_case_a_summary, [], [])
                 elif target.state == TargetState.CONFIRMED:
                     self.target_manager.mark_confirmed(current_track, track_res.frame_id, timestamp_ms)
-                    _emit_decision_log(follow_reason, cands_summary, [], [])
+                    _emit_decision_log(follow_reason, _build_case_a_summary, [], [])
                 elif target.state in (TargetState.TRACKING, TargetState.LOCKED, TargetState.OCCLUDED):
                     self.target_manager.mark_tracking(current_track, track_res.frame_id, timestamp_ms)
-                    _emit_decision_log(follow_reason, cands_summary, [], [])
+                    _emit_decision_log(follow_reason, _build_case_a_summary, [], [])
             elif current_track is None and target.state in (TargetState.TRACKING, TargetState.LOCKED, TargetState.OCCLUDED, TargetState.CONFIRMED):
                 self._last_candidate_scores.clear()
                 self.target_manager.mark_lost(timestamp_ms)
-                _emit_decision_log("TARGET_LOST", cands_summary, [], [])
+                _emit_decision_log("TARGET_LOST", _build_case_a_summary, [], [])
             return
 
         # Case B: On frames where ReID IS evaluated (or target is LOST / OCCLUDED)
@@ -2122,17 +2192,20 @@ class MultiCameraPipeline:
             f"Candidates=[{', '.join(cand_telemetry)}] | Gallery=(man={self.identity.manual_count}, auto={self.identity.auto_count})"
         )
 
-        # Build candidate decision logs
+        # Build candidate decision logs lazily only when decision logging is enabled
         cand_match_map: Dict[int, Tuple[float, float, float, List[int]]] = {}
-        for (cand_tr, _), (eff_s, man_s, auto_s, top3) in zip(candidates_to_extract, match_details):
-            cand_match_map[cand_tr.track_id] = (
-                float(eff_s),
-                float(man_s),
-                float(auto_s),
-                list(top3) if isinstance(top3, (list, tuple)) else [],
-            )
+        if dl_active:
+            for (cand_tr, _), (eff_s, man_s, auto_s, top3) in zip(candidates_to_extract, match_details):
+                cand_match_map[cand_tr.track_id] = (
+                    float(eff_s),
+                    float(man_s),
+                    float(auto_s),
+                    list(top3) if isinstance(top3, (list, tuple)) else [],
+                )
 
         def _build_cands_log() -> List[Dict[str, Any]]:
+            if not dl_active:
+                return []
             records = []
             for tr in track_res.tracks:
                 eff_s, man_s, auto_s, top3 = cand_match_map.get(tr.track_id, (0.0, 0.0, 0.0, []))
@@ -2176,7 +2249,7 @@ class MultiCameraPipeline:
                     self.target_manager.target.state = TargetState.OCCLUDED
                     self._current_track_misses = 0
                     self._switch_consensus.clear()
-                    _emit_decision_log("OCCLUDED_FREEZE", _build_cands_log(), [], [])
+                    _emit_decision_log("OCCLUDED_FREEZE", _build_cands_log, [], [])
                     return
 
                 # Normal non-occluded verification using Phase 1 logic
@@ -2187,7 +2260,7 @@ class MultiCameraPipeline:
                 if has_ambiguity:
                     self.target_manager.mark_uncertain(timestamp_ms)
                     self._current_track_misses += 1
-                    _emit_decision_log("AMBIGUOUS", _build_cands_log(), [], [])
+                    _emit_decision_log("AMBIGUOUS", _build_cands_log, [], [])
                     return
 
                 # Step 2 (target.switch_when_better): an incumbent above match_threshold no
@@ -2225,7 +2298,7 @@ class MultiCameraPipeline:
                             track_id=current_track.track_id,
                         )
                         auto_adds.append(current_track.track_id)
-                    _emit_decision_log("CONFIRM_INCUMBENT", _build_cands_log(), auto_adds, [])
+                    _emit_decision_log("CONFIRM_INCUMBENT", _build_cands_log, auto_adds, [])
                     return
                 is_uncertain = (uncertain_min <= current_sim <= uncertain_max)
                 has_superior_candidate = (
@@ -2237,7 +2310,7 @@ class MultiCameraPipeline:
                 if is_uncertain and not has_superior_candidate:
                     self._current_track_misses += 1
                     self.target_manager.mark_uncertain(timestamp_ms)
-                    _emit_decision_log("UNCERTAIN_INCUMBENT", _build_cands_log(), [], [])
+                    _emit_decision_log("UNCERTAIN_INCUMBENT", _build_cands_log, [], [])
                     return
                 
                 # If we reach here, current_sim is either < uncertain_min, or we are in the 
@@ -2260,7 +2333,7 @@ class MultiCameraPipeline:
                                     f"[ANTI-SCOOP] Lock-switch to Track #{other_tid} REJECTED: "
                                     f"manual anchor check failed (sim_manual={best_other_man_sim:.3f})"
                                 )
-                                _emit_decision_log("REJECT", _build_cands_log(), [], [])
+                                _emit_decision_log("REJECT", _build_cands_log, [], [])
 
                         if manual_anchor_pass:
                             # Immediate switch when margin is decisive or current track is very weak
@@ -2305,7 +2378,7 @@ class MultiCameraPipeline:
                             track_id=best_other_track.track_id,
                         )
                         auto_adds.append(best_other_track.track_id)
-                    _emit_decision_log("SWITCH", _build_cands_log(), auto_adds, rollbacks)
+                    _emit_decision_log("SWITCH", _build_cands_log, auto_adds, rollbacks)
                     return
 
                 if better_alternative and current_sim >= match_thresh:
@@ -2314,11 +2387,11 @@ class MultiCameraPipeline:
                         # Challenger failed the manual-anchor gate: keep the incumbent, no enrollment.
                         self._current_track_misses = 0
                         self.target_manager.mark_confirmed(current_track, track_res.frame_id, timestamp_ms)
-                        _emit_decision_log("CONFIRM_INCUMBENT", _build_cands_log(), [], [])
+                        _emit_decision_log("CONFIRM_INCUMBENT", _build_cands_log, [], [])
                     else:
                         # Waiting for switch consensus: hold the lock, flag it as uncertain.
                         self.target_manager.mark_uncertain(timestamp_ms)
-                        _emit_decision_log("SWITCH_PENDING", _build_cands_log(), [], [])
+                        _emit_decision_log("SWITCH_PENDING", _build_cands_log, [], [])
                     return
 
                 self._current_track_misses += 1
@@ -2329,17 +2402,17 @@ class MultiCameraPipeline:
                     )
                     self.target_manager.mark_rejected(timestamp_ms)
                     self.target_manager.mark_searching(timestamp_ms)
-                    _emit_decision_log("REJECT", _build_cands_log(), [], [])
+                    _emit_decision_log("REJECT", _build_cands_log, [], [])
                 else:
                     self.target_manager.mark_uncertain(timestamp_ms)
-                    _emit_decision_log("UNCERTAIN_INCUMBENT", _build_cands_log(), [], [])
+                    _emit_decision_log("UNCERTAIN_INCUMBENT", _build_cands_log, [], [])
             else:
                 # Current track dropped out of view
                 # Reacquisition is handled exclusively by Scenario 2 (evidence-gated)
                 # to prevent false latching onto bystanders.
                 self.target_manager.mark_lost(timestamp_ms)
                 self.target_manager.mark_searching(timestamp_ms)
-                _emit_decision_log("TARGET_LOST", _build_cands_log(), [], [])
+                _emit_decision_log("TARGET_LOST", _build_cands_log, [], [])
 
         # Scenario 2: Target was LOST, SEARCHING, or REJECTED — Evidence-gated reacquisition (anti-scoop)
         else:
@@ -2472,13 +2545,13 @@ class MultiCameraPipeline:
                         # Let Scenario 1 (mark_confirmed path) handle auto-enrollment
                         # after the reacquired track passes match_thresh for several frames.
                         # This prevents gallery contamination from false reacquisitions.
-                        _emit_decision_log("REACQ", _build_cands_log(), [], [old_track_id] if old_track_id is not None else [])
+                        _emit_decision_log("REACQ", _build_cands_log, [], [old_track_id] if old_track_id is not None else [])
                 else:
                     if evidence_dec.diagnostic_log:
                         logger.debug(evidence_dec.diagnostic_log)
-                    _emit_decision_log("REACQ_PENDING", _build_cands_log(), [], [])
+                    _emit_decision_log("REACQ_PENDING", _build_cands_log, [], [])
             else:
-                _emit_decision_log("REJECT", _build_cands_log(), [], [])
+                _emit_decision_log("REJECT", _build_cands_log, [], [])
 
         new_target_state = target.state
         if prev_target_state in (TargetState.TRACKING, TargetState.LOCKED) and new_target_state == TargetState.LOST:
@@ -2765,18 +2838,40 @@ class MultiCameraPipeline:
             frame_cond.wait(timeout=timeout)
             return frame_seqs.get(camera_id)
 
+    def register_stream_viewer(self, camera_id: str) -> None:
+        """Mark a camera as having an active UI MJPEG stream subscriber."""
+        frame_cond, _ = self._ensure_frame_sync()
+        with frame_cond:
+            if not hasattr(self, "_stream_viewers") or self._stream_viewers is None:
+                self._stream_viewers = {}
+            self._stream_viewers[camera_id] = self._stream_viewers.get(camera_id, 0) + 1
+
+    def unregister_stream_viewer(self, camera_id: str) -> None:
+        """Decrement active UI MJPEG stream subscriber count for a camera."""
+        frame_cond, _ = self._ensure_frame_sync()
+        with frame_cond:
+            viewers = getattr(self, "_stream_viewers", None)
+            if viewers and camera_id in viewers:
+                rem = viewers[camera_id] - 1
+                if rem <= 0:
+                    viewers.pop(camera_id, None)
+                else:
+                    viewers[camera_id] = rem
+
     def get_camera_frame_jpeg(self, camera_id: str, quality: int = 75) -> Optional[bytes]:
-        """Returns the latest frame-locked JPEG bytes for a camera feed under thread-safe lock."""
-        with self._frame_lock:
-            if camera_id in self._latest_jpegs:
-                return self._latest_jpegs[camera_id]
+        """Returns the latest frame-locked JPEG bytes for a camera feed, encoding lazily if uncached."""
+        frame_cond, _ = self._ensure_frame_sync()
+        with frame_cond:
+            cached = self._latest_jpegs.get(camera_id)
+            if cached is not None:
+                return cached
 
         # Fallback to cached frames or active camera reader if available
         frame = None
         node = self._nodes.get(camera_id)
         if node is not None:
             frame = node.last_frame
-            
+
         worker = self._workers.get(camera_id)
         if frame is None and worker is not None:
             frame = worker._last_frame
@@ -2784,16 +2879,14 @@ class MultiCameraPipeline:
                 frame = getattr(worker.camera, "_latest_frame", None)
 
         if frame is not None:
-            try:
-                ret, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
-                if ret:
-                    raw_bytes = buf.tobytes()
-                    # Do not store this live fallback into _latest_jpegs, otherwise the UI
-                    # stream staleness detector will think it's a stable pipeline frame.
-                    # We just return it directly so the stream stays live.
-                    return raw_bytes
-            except Exception:
-                pass
+            raw_bytes = self._encode_stream_jpeg(frame, quality=quality)
+            if raw_bytes is not None:
+                with frame_cond:
+                    # Cache lazily-encoded JPEG if no newer frame arrived while encoding
+                    cur_node = self._nodes.get(camera_id)
+                    if cur_node is None or cur_node.last_frame is frame or cur_node.last_frame is None:
+                        self._latest_jpegs[camera_id] = raw_bytes
+                return raw_bytes
         return None
 
     def get_all_camera_cards(self) -> List[Dict[str, Any]]:
@@ -3131,22 +3224,18 @@ class MultiCameraPipeline:
                     worker.stop()
                 except Exception as e:
                     logger.debug(f"Error stopping worker during pipeline stop: {e}")
+                worker._last_frame = None
+                worker._last_track_result = None
             self._workers.clear()
-            
+
             try:
                 self._executor.shutdown(wait=False, cancel_futures=True)
             except Exception:
                 pass
-                
+
             if self.playback_controller:
                 try:
                     self.playback_controller.release_all()
-                except Exception:
-                    pass
-
-            if getattr(self, "recording_manager", None):
-                try:
-                    self.recording_manager.stop_all()
                 except Exception:
                     pass
 
@@ -3164,8 +3253,23 @@ class MultiCameraPipeline:
                 except Exception:
                     pass
 
-        frame_cond, _ = self._ensure_frame_sync()
+            # Drop retained frame arrays, JPEGs, and transient cooldown state
+            for node in self._nodes.values():
+                node.last_frame = None
+            self._last_candidate_scores.clear()
+            self._switch_consensus.clear()
+            self._bystander_history.clear()
+            self._rejected_handoff_cams.clear()
+            self._rejected_handoff_tracks.clear()
+            self._handoff_source_cooldowns.clear()
+            self._clear_pending_handoff()
+
+        frame_cond, frame_seqs = self._ensure_frame_sync()
         with frame_cond:
+            self._latest_jpegs.clear()
+            frame_seqs.clear()
+            if hasattr(self, "_stream_viewers") and self._stream_viewers:
+                self._stream_viewers.clear()
             frame_cond.notify_all()
         trim_gpu_memory()
         logger.info("[MULTI-CAM] Pipeline stopped.")

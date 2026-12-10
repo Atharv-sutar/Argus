@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -193,9 +194,10 @@ def _package_version(dist_name: str) -> Optional[str]:
 
 
 def _can_import(module_name: str) -> bool:
+    if module_name in sys.modules:
+        return sys.modules[module_name] is not None
     try:
-        importlib.import_module(module_name)
-        return True
+        return importlib.util.find_spec(module_name) is not None
     except Exception:
         return False
 
@@ -294,7 +296,7 @@ def ensure_dependencies() -> bool:
     return _can_import("cv2") and _can_import("numpy") and _can_import("torch") and _can_import("ultralytics")
 
 
-def verify_hardware_acceleration() -> None:
+def verify_hardware_acceleration() -> Optional[object]:
     """Logs resolved hardware tier and CUDA/CPU compute capabilities."""
     try:
         sys.path.insert(0, str(REPO_DIR))
@@ -306,6 +308,7 @@ def verify_hardware_acceleration() -> None:
             f"[HARDWARE] {profile.device_name} | Tier={profile.tier_label} | "
             f"FP16={profile.use_fp16} | Detector={profile.recommended_detector} | ReID={profile.recommended_reid_model}"
         )
+        return profile
     except Exception:
         try:
             import torch
@@ -317,9 +320,10 @@ def verify_hardware_acceleration() -> None:
                 print("[HARDWARE] GPU Not Detected. Running on CPU with accelerated vectorization.")
         except Exception:
             pass
+    return None
 
 
-def ensure_models_cached() -> None:
+def ensure_models_cached(hardware_profile: Optional[object] = None) -> None:
     """Pre-warm recommended detector/ReID model weights once so first UI startup is fast."""
     if os.environ.get("ARGUS_SKIP_MODEL_PREWARM") == "1" or "--map-ui" in sys.argv[1:]:
         return
@@ -330,7 +334,7 @@ def ensure_models_cached() -> None:
         from src.inference.device import detect_hardware_profile
 
         req_dev = "cpu" if _cpu_forced_in_args() else "auto"
-        profile = detect_hardware_profile(requested_device=req_dev)
+        profile = hardware_profile if hardware_profile is not None else detect_hardware_profile(requested_device=req_dev)
 
         # 1. Pre-cache recommended YOLO weights if not already present locally
         rec_det = profile.recommended_detector
@@ -379,8 +383,26 @@ def launch_application() -> None:
     if str(REPO_DIR) not in sys.path:
         sys.path.insert(0, str(REPO_DIR))
 
+    # Avoid duplicating dependency metadata scans inside src.app.main after bootstrap verified them.
+    os.environ["ARGUS_BOOTSTRAPPED"] = "1"
     from src.app.main import main
     main()
+
+
+def _extract_ui_port_from_args() -> Optional[int]:
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg.startswith("--ui-port="):
+            try:
+                return int(arg.split("=", 1)[1])
+            except ValueError:
+                return None
+        if arg == "--ui-port" and i + 1 < len(argv):
+            try:
+                return int(argv[i + 1])
+            except ValueError:
+                return None
+    return 8765
 
 
 def main_bootstrap() -> None:
@@ -388,13 +410,23 @@ def main_bootstrap() -> None:
         print_banner()
         check_and_switch_venv()
 
+        if str(REPO_DIR) not in sys.path:
+            sys.path.insert(0, str(REPO_DIR))
+        os.chdir(str(REPO_DIR))
+        try:
+            from src.app.cleanup import cleanup_before_execution
+
+            cleanup_before_execution(port=_extract_ui_port_from_args())
+        except Exception as cleanup_exc:
+            print(f"[WARNING] Pre-execution cleanup skipped: {cleanup_exc}")
+
         if not ensure_dependencies():
             print("[CRITICAL] Required Python dependencies could not be satisfied.")
             print("           Check internet connectivity for initial setup and re-run run.ps1 / run.bat.")
             sys.exit(1)
 
-        verify_hardware_acceleration()
-        ensure_models_cached()
+        hp_profile = verify_hardware_acceleration()
+        ensure_models_cached(hardware_profile=hp_profile)
         launch_application()
     except KeyboardInterrupt:
         print("\n[ARGUS] Interrupted by user. Exiting cleanly.")

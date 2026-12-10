@@ -45,6 +45,7 @@ class OpenCVCamera(BaseCamera):
         self._cap: Optional[Any] = None
         self._frame_count = 0
         self._start_time: Optional[float] = None
+        self._file_fps: Optional[float] = None
 
         # Threaded capture state
         self._thread: Optional[threading.Thread] = None
@@ -100,6 +101,12 @@ class OpenCVCamera(BaseCamera):
                     return
 
                 self._configure_capture_properties(src, context="open")
+                if isinstance(self.source, str) and not self.source.startswith(("rtsp://", "http://", "https://")):
+                    try:
+                        fps_val = self._cap.get(cv2.CAP_PROP_FPS)
+                        self._file_fps = float(fps_val) if fps_val and fps_val > 0 else None
+                    except Exception:
+                        self._file_fps = None
             except Exception as e:
                 logger.error(f"Exception opening video source {self.source}: {e}")
                 self._is_closed = True
@@ -185,14 +192,8 @@ class OpenCVCamera(BaseCamera):
 
             # Throttle if reading from a file so we don't consume it at max speed
             if isinstance(self.source, str) and not self.source.startswith(("rtsp://", "http://", "https://")):
-                fps = self.fps or 30.0
-                if self._cap is not None and not self.fps:
-                    try:
-                        fps = self._cap.get(cv2.CAP_PROP_FPS) or 30.0
-                    except Exception:
-                        pass
-                sleep_time = 1.0 / float(fps)
-                time.sleep(sleep_time)
+                fps = self.fps or self._file_fps or 30.0
+                time.sleep(1.0 / float(fps))
 
     def _configure_capture_properties(self, src: Union[int, str], context: str = "open") -> None:
         """Configure low-latency capture properties and request MJPG FOURCC on USB webcams."""
@@ -303,6 +304,10 @@ class OpenCVCamera(BaseCamera):
         self._thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=1.5)
+
+        with self._lock:
+            self._latest_frame = None
+            self._has_new_frame = False
 
         with self._cap_lock:
             if self._cap is not None:

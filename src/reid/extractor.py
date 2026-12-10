@@ -27,6 +27,12 @@ from src.inference.device import (
 
 logger = logging.getLogger(__name__)
 
+# Precomputed ImageNet BGR->RGB normalization constants: x * scale + bias == (x/255 - mean)/std
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+_REID_NORM_SCALE = (1.0 / (255.0 * _IMAGENET_STD)).astype(np.float32)
+_REID_NORM_BIAS = (-_IMAGENET_MEAN / _IMAGENET_STD).astype(np.float32)
+
 
 # Modular ReID model registry: allows adding backbones in one place (used by factory, pipeline switcher, and UI API).
 REID_MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
@@ -195,7 +201,6 @@ class PyTorchReIDExtractor(BaseReID):
         return self._weights_report
 
     def _init_model(self) -> None:
-        configure_torch_execution(self.hardware_profile)
         if self.prefer_engine and self.engine_type != "pytorch":
             try:
                 from src.inference.tensorrt_engine import TensorRTInferenceSession
@@ -258,6 +263,7 @@ class PyTorchReIDExtractor(BaseReID):
                 self._trt_session = None
 
         try:
+            configure_torch_execution(self.hardware_profile)
             import torch
             self._device = torch.device(self.device_str)
             logger.info(
@@ -303,18 +309,23 @@ class PyTorchReIDExtractor(BaseReID):
             logger.error(f"Could not load Person-ReID model '{self.model_name}': {e}")
             raise RuntimeError(f"Failed to initialize ReID model '{self.model_name}'") from e
 
-    def _preprocess(self, crop: np.ndarray, target_size: Optional[Tuple[int, int]] = None) -> Optional[np.ndarray]:
+    def _preprocess(
+        self,
+        crop: np.ndarray,
+        target_size: Optional[Tuple[int, int]] = None,
+        out: Optional[np.ndarray] = None,
+    ) -> Optional[np.ndarray]:
         """Preprocesses crop into (C, H, W) normalized float32 tensor with aspect-ratio preservation."""
         if crop is None or crop.size == 0 or cv2 is None:
             return None
 
         target_h, target_w = target_size or self.input_size  # (256, 128)
-        
+
         # Letterbox to maintain 1:2 human aspect ratio without squash distortion
         h, w = crop.shape[:2]
         if h <= 0 or w <= 0:
             return None
-            
+
         target_aspect = target_w / float(target_h)  # 0.5
         current_aspect = w / float(h)
 
@@ -337,13 +348,14 @@ class PyTorchReIDExtractor(BaseReID):
 
         # Standard ReID input format (H=256, W=128)
         resized = cv2.resize(padded, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32)
+        rgb *= _REID_NORM_SCALE
+        rgb += _REID_NORM_BIAS
 
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        normalized = (rgb - mean) / std
-
-        return np.transpose(normalized, (2, 0, 1)).astype(np.float32)
+        if out is not None:
+            np.copyto(out, np.transpose(rgb, (2, 0, 1)))
+            return out
+        return np.ascontiguousarray(np.transpose(rgb, (2, 0, 1)))
 
     def extract(self, crop: np.ndarray) -> Embedding:
         """Extracts primary full-body embedding with high-speed single forward pass."""
@@ -430,31 +442,37 @@ class PyTorchReIDExtractor(BaseReID):
             crop_type="full",
         )
 
-        valid_preps = []
-        indices = []
+        valid_crops: List[np.ndarray] = []
+        indices: List[int] = []
         for i, crop in enumerate(crops):
-            if crop is not None and crop.size > 0:
-                p = self._preprocess(crop)
-                if p is not None:
-                    valid_preps.append(p)
-                    indices.append(i)
+            if crop is not None and crop.size > 0 and crop.shape[0] > 0 and crop.shape[1] > 0 and cv2 is not None:
+                valid_crops.append(crop)
+                indices.append(i)
 
-        if not valid_preps:
+        if not valid_crops:
             return [zero_emb() for _ in crops]
 
         feats_list = []
         chunk_size = max(1, self.batch_size)
+        target_h, target_w = self.input_size
 
-        for i in range(0, len(valid_preps), chunk_size):
-            chunk_preps = valid_preps[i : i + chunk_size]
+        for i in range(0, len(valid_crops), chunk_size):
+            chunk_crops = valid_crops[i : i + chunk_size]
+            batch_arr = np.empty((len(chunk_crops), 3, target_h, target_w), dtype=np.float32)
+            valid_in_chunk = 0
+            for crop in chunk_crops:
+                if self._preprocess(crop, out=batch_arr[valid_in_chunk]) is not None:
+                    valid_in_chunk += 1
+            if valid_in_chunk == 0:
+                continue
+            if valid_in_chunk < len(chunk_crops):
+                batch_arr = np.ascontiguousarray(batch_arr[:valid_in_chunk])
             chunk_feats = None
 
             # 1. Accelerated Engine Path (TensorRT / ONNX Runtime CUDA)
             if self._trt_session is not None:
                 try:
-                    batch_arr = np.stack(chunk_preps).astype(np.float32)
                     chunk_feats = self._trt_session.run(batch_arr)
-                    del batch_arr
                 except Exception as e:
                     logger.warning(f"Error in accelerated ReID batch inference ({e}). Falling back to PyTorch.")
                     chunk_feats = None
@@ -463,7 +481,7 @@ class PyTorchReIDExtractor(BaseReID):
             if chunk_feats is None and self._model is not None:
                 try:
                     import torch
-                    batch_tensor = torch.from_numpy(np.stack(chunk_preps)).to(self._device)
+                    batch_tensor = torch.from_numpy(batch_arr).to(self._device)
                     with torch.inference_mode():
                         if self._use_fp16 and self.hardware_profile.device_type == "cuda":
                             with torch.autocast("cuda", dtype=torch.float16):
@@ -474,7 +492,9 @@ class PyTorchReIDExtractor(BaseReID):
                     del batch_tensor
                 except Exception as e:
                     logger.error(f"Error in batch PyTorch ReID extraction: {e}")
-                    chunk_feats = np.zeros((len(chunk_preps), self.feature_dim), dtype=np.float32)
+                    chunk_feats = np.zeros((valid_in_chunk, self.feature_dim), dtype=np.float32)
+
+            del batch_arr
 
             if chunk_feats is not None:
                 if len(chunk_feats.shape) > 2:

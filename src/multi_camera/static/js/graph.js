@@ -486,8 +486,16 @@ class GraphCanvas {
   }
 
   startRenderLoop() {
-    const render = () => {
-      this.draw();
+    let lastDrawTime = 0;
+    const render = (now) => {
+      // Skip 2D canvas redraws while Topology View or tab is hidden to avoid idle CPU/GPU churn
+      if (!document.hidden && this.canvas && this.canvas.offsetParent !== null) {
+        const isInteracting = Boolean(this.draggedNode || this.isPanning || this.connectStartNode);
+        if (isInteracting || (now - lastDrawTime) >= 50) {
+          this.draw();
+          lastDrawTime = now;
+        }
+      }
       requestAnimationFrame(render);
     };
     requestAnimationFrame(render);

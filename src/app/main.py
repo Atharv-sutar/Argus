@@ -24,6 +24,7 @@ try:
 except ImportError:
     cv2 = None
 
+from src.app.cleanup import cleanup_before_execution, is_port_available
 from src.core.config import AppConfig
 from src.core.logging_config import setup_logging
 from src.core.multi_camera_types import CameraNodeConfig, SourceType
@@ -391,6 +392,16 @@ def run_multi_camera_app(
     ensure_technologies(config)
 
     resolved_port = int(ui_port if ui_port is not None else config.multi_camera.ui_port)
+    cleanup_before_execution(
+        port=resolved_port if serve_ui else None,
+        exports_dir=getattr(getattr(config, "forensic", None), "export_dir", "exports"),
+    )
+    if serve_ui and "PYTEST_CURRENT_TEST" not in os.environ and not is_port_available("127.0.0.1", resolved_port):
+        raise RuntimeError(
+            f"UI port {resolved_port} is already occupied by another process. "
+            f"Close the conflicting process or pass '--ui-port <port>'."
+        )
+
     if synthetic and source is None:
         source = "synthetic"
 
@@ -433,105 +444,115 @@ def run_multi_camera_app(
         except Exception as e:
             logger.warning(f"Could not persist auto-loaded graph to '{target_graph_file}': {e}")
 
-    pipeline = build_multi_camera_pipeline(config, graph_path=graph_path, graph=loaded_graph)
-    if loaded_graph and loaded_graph.node_count() > 0:
-        first_cam = sorted(list(loaded_graph.all_camera_ids()))[0]
-        pipeline.set_active_camera(first_cam)
-        if target_id is not None:
-            pipeline.select_target_by_id(first_cam, target_id)
-    elif target_id is not None and pipeline.active_camera_id:
-        pipeline.select_target_by_id(pipeline.active_camera_id, target_id)
-
+    pipeline: Optional[MultiCameraPipeline] = None
     server = None
-    if serve_ui:
-        server = run_ui_server(port=resolved_port, graph_file=target_graph_file, pipeline=pipeline, block=False)
-        logger.info(f"Surveillance Operations Center web UI available at http://127.0.0.1:{resolved_port}")
-        _launch_browser_when_ready(resolved_port)
-
-    # Register OS termination signals for clean shutdown
-    import signal
-    def _sig_handler(signum, frame):
-        logger.info(f"Shutdown signal received ({signum}). Terminating Argus...")
-        pipeline.stop()
-        if "PYTEST_CURRENT_TEST" not in os.environ:
-            os._exit(0)
-
-    try:
-        signal.signal(signal.SIGINT, _sig_handler)
-        signal.signal(signal.SIGTERM, _sig_handler)
-    except Exception:
-        pass
-
     show_window = not no_gui and config.visualization.show_window and (cv2 is not None)
     window_name = "Argus Multi-Camera Surveillance"
 
-    # --- UI State Machine ---
-    ui_state = "MONITORING"   # MONITORING | CAMERA_FOCUS | TARGET_TRACKING | SEARCH_VIEW | HANDOFF_CONFIRM
-    focused_camera_id: Optional[str] = None
-    handoff_new_cam_id: Optional[str] = None
-    current_tile_maps: List[Dict[str, Any]] = []
-    handoff_confirm_delay = config.multi_camera.search.handoff_confirm_delay_s
+    try:
+        pipeline = build_multi_camera_pipeline(config, graph_path=graph_path, graph=loaded_graph)
+        if loaded_graph and loaded_graph.node_count() > 0:
+            first_cam = sorted(list(loaded_graph.all_camera_ids()))[0]
+            pipeline.set_active_camera(first_cam)
+            if target_id is not None:
+                pipeline.select_target_by_id(first_cam, target_id)
+        elif target_id is not None and pipeline.active_camera_id:
+            pipeline.select_target_by_id(pipeline.active_camera_id, target_id)
 
-    def on_mouse(event, x, y, flags, param):
-        nonlocal ui_state, focused_camera_id
-        if event == cv2.EVENT_LBUTTONDOWN:
-            if ui_state == "MONITORING":
-                # Click a camera tile → CAMERA_FOCUS
-                for tile in current_tile_maps:
-                    if tile["x1"] <= x <= tile["x2"] and tile["y1"] <= y <= tile["y2"]:
-                        focused_camera_id = tile["camera_id"]
-                        ui_state = "CAMERA_FOCUS"
-                        logger.info(f"[UI] MONITORING → CAMERA_FOCUS on '{focused_camera_id}'")
-                        break
+        if serve_ui:
+            server = run_ui_server(port=resolved_port, graph_file=target_graph_file, pipeline=pipeline, block=False)
+            logger.info(f"Surveillance Operations Center web UI available at http://127.0.0.1:{resolved_port}")
+            _launch_browser_when_ready(resolved_port)
 
-            elif ui_state == "CAMERA_FOCUS":
-                # Click on person → select target → TARGET_TRACKING
-                if focused_camera_id:
-                    selected_id = pipeline.select_target_on_camera(focused_camera_id, float(x), float(y))
-                    if selected_id is not None:
-                        ui_state = "TARGET_TRACKING"
-                        logger.info(f"[UI] CAMERA_FOCUS → TARGET_TRACKING | Target selected on '{focused_camera_id}' Tracker={selected_id}")
+        # Register OS termination signals for clean shutdown
+        import signal
+        def _sig_handler(signum, frame):
+            logger.info(f"Shutdown signal received ({signum}). Terminating Argus...")
+            if pipeline is not None:
+                try:
+                    pipeline.stop()
+                except Exception:
+                    pass
+            if server is not None:
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
+            if "PYTEST_CURRENT_TEST" not in os.environ:
+                os._exit(0)
 
-            elif ui_state == "TARGET_TRACKING":
-                # Re-select target on active camera
-                active_id = pipeline.active_camera_id
-                if active_id:
-                    selected_id = pipeline.select_target_on_camera(active_id, float(x), float(y))
-                    if selected_id is not None:
-                        logger.info(f"[UI] Re-selected target on '{active_id}' Tracker={selected_id}")
+        try:
+            signal.signal(signal.SIGINT, _sig_handler)
+            signal.signal(signal.SIGTERM, _sig_handler)
+        except Exception:
+            pass
 
-            elif ui_state in ("SEARCH_VIEW", "HANDOFF_CONFIRM"):
-                # Click on a search camera tile
-                for tile in current_tile_maps:
-                    if tile["x1"] <= x <= tile["x2"] and tile["y1"] <= y <= tile["y2"]:
-                        cam_id = tile["camera_id"]
-                        local_x = (x - tile["x1"]) * tile["scale_x"]
-                        local_y = (y - tile["y1"]) * tile["scale_y"]
-                        selected_id = pipeline.select_target_on_camera(cam_id, float(local_x), float(local_y))
+        # --- UI State Machine ---
+        ui_state = "MONITORING"   # MONITORING | CAMERA_FOCUS | TARGET_TRACKING | SEARCH_VIEW | HANDOFF_CONFIRM
+        focused_camera_id: Optional[str] = None
+        handoff_new_cam_id: Optional[str] = None
+        current_tile_maps: List[Dict[str, Any]] = []
+        handoff_confirm_delay = config.multi_camera.search.handoff_confirm_delay_s
+
+        def on_mouse(event, x, y, flags, param):
+            nonlocal ui_state, focused_camera_id
+            if event == cv2.EVENT_LBUTTONDOWN:
+                if ui_state == "MONITORING":
+                    # Click a camera tile → CAMERA_FOCUS
+                    for tile in current_tile_maps:
+                        if tile["x1"] <= x <= tile["x2"] and tile["y1"] <= y <= tile["y2"]:
+                            focused_camera_id = tile["camera_id"]
+                            ui_state = "CAMERA_FOCUS"
+                            logger.info(f"[UI] MONITORING → CAMERA_FOCUS on '{focused_camera_id}'")
+                            break
+
+                elif ui_state == "CAMERA_FOCUS":
+                    # Click on person → select target → TARGET_TRACKING
+                    if focused_camera_id:
+                        selected_id = pipeline.select_target_on_camera(focused_camera_id, float(x), float(y))
                         if selected_id is not None:
                             ui_state = "TARGET_TRACKING"
-                            logger.info(f"[UI] Manual target selection on '{cam_id}' → TARGET_TRACKING")
-                        break
+                            logger.info(f"[UI] CAMERA_FOCUS → TARGET_TRACKING | Target selected on '{focused_camera_id}' Tracker={selected_id}")
 
-        elif event == cv2.EVENT_RBUTTONDOWN:
-            # Right-click: Manual "add to gallery" capture
-            if ui_state in ("TARGET_TRACKING", "CAMERA_FOCUS"):
-                cam_id = focused_camera_id if ui_state == "CAMERA_FOCUS" else pipeline.active_camera_id
-                if cam_id and pipeline.target_manager.is_active():
-                    ok = pipeline.add_manual_target_sample(cam_id)
-                    if ok:
-                        logger.info(
-                            f"[UI] Captured manual protected sample on '{cam_id}' "
-                            f"(Gallery={pipeline.gallery.size}/{pipeline.gallery.max_size})"
-                        )
+                elif ui_state == "TARGET_TRACKING":
+                    # Re-select target on active camera
+                    active_id = pipeline.active_camera_id
+                    if active_id:
+                        selected_id = pipeline.select_target_on_camera(active_id, float(x), float(y))
+                        if selected_id is not None:
+                            logger.info(f"[UI] Re-selected target on '{active_id}' Tracker={selected_id}")
 
-    if show_window:
-        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-        cv2.setMouseCallback(window_name, on_mouse)
+                elif ui_state in ("SEARCH_VIEW", "HANDOFF_CONFIRM"):
+                    # Click on a search camera tile
+                    for tile in current_tile_maps:
+                        if tile["x1"] <= x <= tile["x2"] and tile["y1"] <= y <= tile["y2"]:
+                            cam_id = tile["camera_id"]
+                            local_x = (x - tile["x1"]) * tile["scale_x"]
+                            local_y = (y - tile["y1"]) * tile["scale_y"]
+                            selected_id = pipeline.select_target_on_camera(cam_id, float(local_x), float(local_y))
+                            if selected_id is not None:
+                                ui_state = "TARGET_TRACKING"
+                                logger.info(f"[UI] Manual target selection on '{cam_id}' → TARGET_TRACKING")
+                            break
 
-    logger.info("Starting Argus Multi-Camera Surveillance. State: MONITORING")
+            elif event == cv2.EVENT_RBUTTONDOWN:
+                # Right-click: Manual "add to gallery" capture
+                if ui_state in ("TARGET_TRACKING", "CAMERA_FOCUS"):
+                    cam_id = focused_camera_id if ui_state == "CAMERA_FOCUS" else pipeline.active_camera_id
+                    if cam_id and pipeline.target_manager.is_active():
+                        ok = pipeline.add_manual_target_sample(cam_id)
+                        if ok:
+                            logger.info(
+                                f"[UI] Captured manual protected sample on '{cam_id}' "
+                                f"(Gallery={pipeline.gallery.size}/{pipeline.gallery.max_size})"
+                            )
 
-    try:
+        if show_window:
+            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+            cv2.setMouseCallback(window_name, on_mouse)
+
+        logger.info("Starting Argus Multi-Camera Surveillance. State: MONITORING")
+
         while pipeline.is_running and not is_shutdown_requested():
             if show_window and cv2 is not None:
                 # If operator closed the OpenCV window via 'X' button, initiate clean shutdown
@@ -737,13 +758,21 @@ def run_multi_camera_app(
     except KeyboardInterrupt:
         logger.info("Multi-camera pipeline interrupted.")
     finally:
-        pipeline.stop()
+        if pipeline is not None:
+            try:
+                pipeline.stop()
+            except Exception:
+                pass
         if show_window and cv2 is not None:
             try:
                 cv2.destroyAllWindows()
             except Exception:
                 pass
         if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
             try:
                 server.server_close()
             except Exception:
@@ -759,6 +788,9 @@ def run_map_ui(
     port: int = 8765,
 ) -> None:
     """Launches the interactive Camera Mapping Web UI server."""
+    cleanup_before_execution(port=port)
+    if "PYTEST_CURRENT_TEST" not in os.environ and not is_port_available("127.0.0.1", port):
+        raise RuntimeError(f"UI port {port} is already occupied by another process.")
     logger.info(f"Opening Argus Camera Mapping UI at http://127.0.0.1:{port}")
     _launch_browser_when_ready(port)
     try:
@@ -787,6 +819,11 @@ def run_app(
         logger.warning(f"Config file '{config_path}' not found. Using defaults.")
         config = AppConfig()
 
+    cleanup_before_execution(
+        port=None,
+        exports_dir=getattr(getattr(config, "forensic", None), "export_dir", "exports"),
+    )
+
     from src.core.dependencies import ensure_technologies
     ensure_technologies(config)
 
@@ -801,43 +838,45 @@ def run_app(
             synthetic = True
             source = None
 
-    pipeline = build_pipeline(
-        config=config,
-        source_override=source,
-        device_override=device,
-        use_synthetic=synthetic,
-        initial_target_id=target_id,
-    )
-
-    window_name = config.visualization.window_name
+    pipeline: Optional[MultiCameraPipeline] = None
     show_window = config.visualization.show_window and not no_gui and (cv2 is not None)
-    cam_id = pipeline.active_camera_id or "cam_0"
-
-    # Mouse callback to allow clicking directly on targets in GUI window
-    def on_mouse(event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            selected_id = pipeline.select_target_on_camera(cam_id, float(x), float(y))
-            if selected_id is not None:
-                logger.info(f"[USER ACTION] Clicked and locked onto Target ID: {selected_id} (Gallery seeded)")
-        elif event == cv2.EVENT_RBUTTONDOWN:
-            if pipeline.target_manager.is_active():
-                ok = pipeline.add_manual_target_sample(cam_id)
-                if ok:
-                    logger.info(
-                        f"[USER ACTION] Right-click captured manual sample on '{cam_id}' "
-                        f"(Gallery: {pipeline.gallery.size}/{pipeline.gallery.max_size})"
-                    )
-
-    if show_window:
-        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-        cv2.setMouseCallback(window_name, on_mouse)
-
-    logger.info(
-        "Starting Argus pipeline. Controls: Left-Click: Select Target | "
-        "Right-Click / 'a': Add Angle to Gallery | 'c': Clear | 'q': Quit"
-    )
 
     try:
+        pipeline = build_pipeline(
+            config=config,
+            source_override=source,
+            device_override=device,
+            use_synthetic=synthetic,
+            initial_target_id=target_id,
+        )
+
+        window_name = config.visualization.window_name
+        cam_id = pipeline.active_camera_id or "cam_0"
+
+        # Mouse callback to allow clicking directly on targets in GUI window
+        def on_mouse(event, x, y, flags, param):
+            if event == cv2.EVENT_LBUTTONDOWN:
+                selected_id = pipeline.select_target_on_camera(cam_id, float(x), float(y))
+                if selected_id is not None:
+                    logger.info(f"[USER ACTION] Clicked and locked onto Target ID: {selected_id} (Gallery seeded)")
+            elif event == cv2.EVENT_RBUTTONDOWN:
+                if pipeline.target_manager.is_active():
+                    ok = pipeline.add_manual_target_sample(cam_id)
+                    if ok:
+                        logger.info(
+                            f"[USER ACTION] Right-click captured manual sample on '{cam_id}' "
+                            f"(Gallery: {pipeline.gallery.size}/{pipeline.gallery.max_size})"
+                        )
+
+        if show_window:
+            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+            cv2.setMouseCallback(window_name, on_mouse)
+
+        logger.info(
+            "Starting Argus pipeline. Controls: Left-Click: Select Target | "
+            "Right-Click / 'a': Add Angle to Gallery | 'c': Clear | 'q': Quit"
+        )
+
         for results in pipeline.stream():
             active_cam = pipeline.active_camera_id or cam_id
             data = results.get(active_cam)
@@ -888,7 +927,11 @@ def run_app(
     except KeyboardInterrupt:
         logger.info("Pipeline interrupted by user.")
     finally:
-        pipeline.stop()
+        if pipeline is not None:
+            try:
+                pipeline.stop()
+            except Exception:
+                pass
         if show_window:
             try:
                 cv2.destroyAllWindows()

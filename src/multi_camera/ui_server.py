@@ -842,9 +842,15 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     self._send_cors_headers("GET, OPTIONS")
                     self.end_headers()
 
+                    reg_fn = getattr(self.runtime_pipeline, "register_stream_viewer", None) if self.runtime_pipeline is not None else None
+                    unreg_fn = getattr(self.runtime_pipeline, "unregister_stream_viewer", None) if self.runtime_pipeline is not None else None
+                    if callable(reg_fn):
+                        reg_fn(cam_id)
+
                     try:
                         last_frame_id = None
                         last_changed_time = time.time()
+                        placeholder_bytes: Optional[bytes] = None
                         while not _SHUTDOWN_EVENT.is_set() and (self.runtime_pipeline is None or getattr(self.runtime_pipeline, "is_running", True)):
                             if self.runtime_pipeline is not None:
                                 has_cam_fn = getattr(self.runtime_pipeline, "has_camera", None)
@@ -880,14 +886,15 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                                     time.sleep(0.5)
                                     continue
 
-                                if cv2 is not None and np is not None:
+                                if placeholder_bytes is None and cv2 is not None and np is not None:
                                     blank = np.zeros((360, 640, 3), dtype=np.uint8)
                                     blank[:] = (18, 22, 32)
                                     cv2.rectangle(blank, (0, 0), (639, 359), (45, 55, 75), 1)
                                     cv2.putText(blank, f"STANDBY [{cam_id}]", (190, 175), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 242, 254), 1, cv2.LINE_AA)
                                     cv2.putText(blank, "Awaiting signal / Target tracking", (170, 205), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (130, 145, 165), 1, cv2.LINE_AA)
                                     _, buf = cv2.imencode(".jpg", blank, [cv2.IMWRITE_JPEG_QUALITY, 50])
-                                    frame_bytes = buf.tobytes()
+                                    placeholder_bytes = buf.tobytes()
+                                frame_bytes = placeholder_bytes
 
                             if frame_bytes is not None:
                                 # Staleness detection: using sequence number or length fallback
@@ -923,6 +930,8 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     except Exception as e:
                         logger.debug(f"[LIVE MATRIX] Stream client disconnected for camera '{cam_id}': {e}")
                     finally:
+                        if callable(unreg_fn):
+                            unreg_fn(cam_id)
                         logger.info(f"[LIVE MATRIX] [STREAM END] Client {self.address_string()} disconnected from MJPEG stream for '{cam_id}'")
                     return
 
@@ -1207,27 +1216,39 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 self._send_security_headers()
                 self._send_cors_headers("GET, OPTIONS")
                 self.end_headers()
-                
+
+                import dataclasses
+                last_gallery_sig: Any = object()
                 try:
                     while not _SHUTDOWN_EVENT.is_set() and (self.runtime_pipeline is None or getattr(self.runtime_pipeline, "is_running", True)):
                         if self.runtime_pipeline is not None:
                             gallery = self.runtime_pipeline.gallery
-                            max_items = getattr(gallery, "max_size", 100) if gallery else 100
-                            thumbnails = gallery.get_thumbnails(max_count=max_items) if gallery else []
-                            
                             pending_handoff = self._build_pending_handoff_payload()
-                                
-                            import dataclasses
+
                             telemetry = self.runtime_pipeline.get_telemetry()
                             event_data = dataclasses.asdict(telemetry)
                             if gallery is not None:
-                                event_data["gallery"] = {
-                                    "size": gallery.size,
-                                    "max_size": gallery.max_size,
-                                    "manual_count": gallery.manual_count,
-                                    "auto_count": gallery.auto_count,
-                                    "thumbnails": thumbnails,
-                                }
+                                crop_keys = tuple(sorted(getattr(gallery, "_entry_crops", {}).keys()))
+                                cur_sig = (gallery.size, gallery.manual_count, gallery.auto_count, crop_keys)
+                                if cur_sig != last_gallery_sig:
+                                    max_items = getattr(gallery, "max_size", 100)
+                                    thumbnails = gallery.get_thumbnails(max_count=max_items)
+                                    last_gallery_sig = cur_sig
+                                    event_data["gallery"] = {
+                                        "size": gallery.size,
+                                        "max_size": gallery.max_size,
+                                        "manual_count": gallery.manual_count,
+                                        "auto_count": gallery.auto_count,
+                                        "thumbnails": thumbnails,
+                                    }
+                                else:
+                                    event_data["gallery"] = {
+                                        "size": gallery.size,
+                                        "max_size": gallery.max_size,
+                                        "manual_count": gallery.manual_count,
+                                        "auto_count": gallery.auto_count,
+                                        "unchanged": True,
+                                    }
                             event_data["pending_handoff"] = pending_handoff
                             event_data["topology_version"] = getattr(self.runtime_pipeline.graph, "topology_version", 1)
                             if getattr(self.runtime_pipeline, "playback_controller", None) is not None:
@@ -1238,12 +1259,12 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                                     "is_playing": pc.is_playing,
                                     "speed": pc.playback_speed,
                                 }
-                            
+
                             payload = json.dumps(event_data)
                             self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                             self.wfile.flush()
-                        
-                        time.sleep(0.1)  # 10Hz telemetry updates
+
+                        time.sleep(0.2)  # 5Hz telemetry updates
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
                     pass
                 except Exception as e:
@@ -2336,6 +2357,15 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                         self.runtime_pipeline.stop()
                     except Exception as e:
                         logger.warning(f"Error stopping pipeline: {e}")
+                if self.server is not None:
+                    try:
+                        self.server.shutdown()
+                    except Exception:
+                        pass
+                    try:
+                        self.server.server_close()
+                    except Exception:
+                        pass
                 logger.info("[SERVER] All pipeline workers and camera handles released. Process exiting cleanly.")
                 time.sleep(0.05)
                 if "PYTEST_CURRENT_TEST" not in os.environ:

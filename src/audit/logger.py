@@ -4,6 +4,7 @@ Forensic Audit Logger module for immutable chain-of-custody tracking.
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import logging
 import sqlite3
@@ -54,7 +55,7 @@ class AuditLogger:
 
     def _init_db(self) -> None:
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS audit_log (
@@ -92,7 +93,7 @@ class AuditLogger:
         
         with self._lock:
             try:
-                with sqlite3.connect(self.db_path) as conn:
+                with closing(sqlite3.connect(self.db_path)) as conn:
                     cursor = conn.cursor()
                     prev_hash = self._get_last_hash(cursor)
                     row_hash = self._compute_hash(timestamp_utc, event_type.value, detail_json, prev_hash)
@@ -111,7 +112,7 @@ class AuditLogger:
         logs = []
         with self._lock:
             try:
-                with sqlite3.connect(self.db_path) as conn:
+                with closing(sqlite3.connect(self.db_path)) as conn:
                     conn.row_factory = sqlite3.Row
                     cursor = conn.cursor()
                     cursor.execute("""
@@ -140,7 +141,7 @@ class AuditLogger:
         """Clear all audit log entries."""
         with self._lock:
             try:
-                with sqlite3.connect(self.db_path) as conn:
+                with closing(sqlite3.connect(self.db_path)) as conn:
                     cursor = conn.cursor()
                     cursor.execute("DELETE FROM audit_log")
                     conn.commit()
@@ -154,7 +155,7 @@ class AuditLogger:
         """
         with self._lock:
             try:
-                with sqlite3.connect(self.db_path) as conn:
+                with closing(sqlite3.connect(self.db_path)) as conn:
                     conn.row_factory = sqlite3.Row
                     cursor = conn.cursor()
                     cursor.execute("SELECT * FROM audit_log ORDER BY id ASC")
@@ -186,7 +187,7 @@ class AuditLogger:
         """Export the audit log to a human-readable JSON format."""
         with self._lock:
             try:
-                with sqlite3.connect(self.db_path) as conn:
+                with closing(sqlite3.connect(self.db_path)) as conn:
                     cursor = conn.cursor()
                     cursor.execute("SELECT id, timestamp_utc, event_type, camera_id, track_id, detail_json FROM audit_log ORDER BY id ASC")
                     entries = []

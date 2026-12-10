@@ -2,6 +2,7 @@
 # - AnnotationStore.get_in_range (lines 111-112): Time-window query helper retained for future timeline filtering UI.
 # - AnnotationStore.clear_all (lines 114-119): Bulk annotation clear helper retained for administrative/test cleanup.
 
+from contextlib import closing
 import logging
 import sqlite3
 import json
@@ -38,7 +39,7 @@ class AnnotationStore:
 
     def _init_db(self):
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS annotations (
                         annotation_id TEXT PRIMARY KEY,
@@ -51,13 +52,14 @@ class AnnotationStore:
                     )
                 """)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_anno_cam_time ON annotations(camera_id, timestamp_ms)")
+                conn.commit()
         except sqlite3.Error as e:
             logger.error(f"Failed to initialize AnnotationStore DB: {e}")
 
     def add(self, annotation: Annotation) -> None:
         try:
             bbox_str = json.dumps(annotation.bbox) if annotation.bbox else None
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 conn.execute("""
                     INSERT INTO annotations (annotation_id, timestamp_ms, camera_id, text, created_at, bbox_json, annotation_type)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -70,12 +72,13 @@ class AnnotationStore:
                     bbox_str,
                     annotation.annotation_type
                 ))
+                conn.commit()
         except sqlite3.Error as e:
             logger.error(f"Failed to add annotation: {e}")
 
     def update(self, annotation_id: str, text: str, annotation_type: Optional[str] = None) -> bool:
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 if annotation_type:
                     cursor = conn.execute("""
                         UPDATE annotations 
@@ -88,6 +91,7 @@ class AnnotationStore:
                         SET text = ?
                         WHERE annotation_id = ?
                     """, (text, annotation_id))
+                conn.commit()
                 return cursor.rowcount > 0
         except sqlite3.Error as e:
             logger.error(f"Failed to update annotation: {e}")
@@ -95,8 +99,9 @@ class AnnotationStore:
 
     def remove(self, annotation_id: str) -> bool:
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.execute("DELETE FROM annotations WHERE annotation_id = ?", (annotation_id,))
+                conn.commit()
                 return cursor.rowcount > 0
         except sqlite3.Error as e:
             logger.error(f"Failed to remove annotation: {e}")
@@ -113,8 +118,9 @@ class AnnotationStore:
 
     def clear_all(self):
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 conn.execute("DELETE FROM annotations")
+                conn.commit()
         except sqlite3.Error as e:
             logger.error(f"Failed to clear annotations: {e}")
 
@@ -131,7 +137,7 @@ class AnnotationStore:
     def _query(self, sql: str, params: tuple) -> List[Annotation]:
         results = []
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(sql, params)
                 for row in cursor:

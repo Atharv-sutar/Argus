@@ -17,6 +17,10 @@ class SurveillanceApp {
     this._suppressTelemetryUntil = 0;
     this._isSwitchingSource = false;
     this._snapshotPollTimer = null;
+    this._lastGallerySig = null;
+    this._lastGalleryState = null;
+    this._lastTrailSig = null;
+    this._lastAuditSig = null;
 
     // Topology Graph Canvas & Managers
     this.inspector = new Inspector(this);
@@ -28,8 +32,12 @@ class SurveillanceApp {
     this.loadLiveMatrix();
     this.startPolling();
 
-    window.addEventListener('beforeunload', () => this.closeMatrixStreams());
-    window.addEventListener('pagehide', () => this.closeMatrixStreams());
+    const cleanupOnExit = () => {
+      this.closeMatrixStreams();
+      this.stopPolling();
+    };
+    window.addEventListener('beforeunload', cleanupOnExit);
+    window.addEventListener('pagehide', cleanupOnExit);
   }
 
   initElements() {
@@ -426,6 +434,8 @@ class SurveillanceApp {
         if (this.cardTargetSamples) this.cardTargetSamples.textContent = '0 manual / 0 auto';
         if (this.galleryCountBadge) this.galleryCountBadge.textContent = '0 / 100';
         if (this.galleryCardsList) {
+          this._lastGallerySig = null;
+          this._lastGalleryState = 'UNSELECTED';
           this.galleryCardsList.innerHTML = `
             <div class="gallery-empty-state">
               <div class="empty-icon">&#128100;</div>
@@ -434,6 +444,7 @@ class SurveillanceApp {
             </div>`;
         }
         if (this.transitTrailEl) {
+          this._lastTrailSig = null;
           this.transitTrailEl.innerHTML = `
             <div class="trail-empty" style="padding: 20px 8px; text-align: center; color: var(--text-muted); font-size: 11px; line-height: 1.5;">
               <span style="font-size: 14px;">🚶</span><br>
@@ -1504,11 +1515,11 @@ class SurveillanceApp {
     }
   }
 
-  async safeQuit() {
-    if (this._isShuttingDown) return;
-    this._isShuttingDown = true;
-
-    // 1. Immediately clear all polling timers
+  stopPolling() {
+    if (this.telemetrySource) {
+      try { this.telemetrySource.close(); } catch (_) {}
+      this.telemetrySource = null;
+    }
     if (this.statusPollTimer) {
       clearInterval(this.statusPollTimer);
       this.statusPollTimer = null;
@@ -1525,12 +1536,25 @@ class SurveillanceApp {
       clearInterval(this.auditLogPollTimer);
       this.auditLogPollTimer = null;
     }
+    if (this.fastScanTimer) {
+      clearInterval(this.fastScanTimer);
+      this.fastScanTimer = null;
+    }
+    if (this.exportPollTimer) {
+      clearInterval(this.exportPollTimer);
+      this.exportPollTimer = null;
+    }
+  }
+
+  async safeQuit() {
+    if (this._isShuttingDown) return;
+    this._isShuttingDown = true;
+
+    // 1. Immediately clear all polling timers and close EventSource
+    this.stopPolling();
 
     // 2. Disconnect all live MJPEG video streams immediately to release sockets & server threads
-    document.querySelectorAll('.camera-feed-img').forEach(img => {
-      img.onerror = null;
-      img.src = '';
-    });
+    this.closeMatrixStreams();
 
     // 3. Immediately render clean shutdown screen for instant user feedback
     document.body.innerHTML = `
@@ -2086,7 +2110,9 @@ class SurveillanceApp {
 
     if (this.auditLogPollTimer) clearInterval(this.auditLogPollTimer);
     this.updateAuditLog();
-    this.auditLogPollTimer = setInterval(() => this.updateAuditLog(), 3000);
+    this.auditLogPollTimer = setInterval(() => {
+      if (!document.hidden) this.updateAuditLog();
+    }, 3000);
   }
 
   async updateAuditLog() {
@@ -2095,7 +2121,14 @@ class SurveillanceApp {
       if (res && res.success && res.logs) {
         const container = document.getElementById('topo-event-log-container') || document.getElementById('event-log-container');
         if (!container) return;
-        
+
+        const firstLog = res.logs[0];
+        const auditSig = res.logs.length > 0
+          ? `${res.logs.length}:${firstLog.id ?? ''}:${firstLog.timestamp_utc || firstLog.timestamp || ''}`
+          : 'empty';
+        if (auditSig === this._lastAuditSig) return;
+        this._lastAuditSig = auditSig;
+
         if (res.logs.length === 0) {
           container.innerHTML = '<div style="color: var(--text-dim);">System initialized. Waiting for events...</div>';
           return;
@@ -2263,7 +2296,11 @@ class SurveillanceApp {
         this.transitTrailEl = document.getElementById('transit-trail-display');
       }
       if (this.transitTrailEl) {
-        if (trail.length === 0) {
+        const lastTrailItem = trail.length > 0 ? trail[trail.length - 1] : null;
+        const trailSig = `${st.active_camera_id || ''}:${trail.length}:${lastTrailItem ? `${lastTrailItem.camera_id || lastTrailItem}|${lastTrailItem.event || ''}|${lastTrailItem.timestamp || ''}|${lastTrailItem.track_id || ''}` : 'empty'}`;
+        if (trailSig !== this._lastTrailSig) {
+          this._lastTrailSig = trailSig;
+          if (trail.length === 0) {
           this.transitTrailEl.innerHTML = `
             <div class="trail-empty" style="padding: 20px 8px; text-align: center; color: var(--text-muted); font-size: 11px; line-height: 1.5;">
               <span style="font-size: 14px;">🚶</span><br>
@@ -2327,7 +2364,8 @@ class SurveillanceApp {
               `;
             }
           }
-          this.transitTrailEl.innerHTML = html;
+            this.transitTrailEl.innerHTML = html;
+          }
         }
       }
 
@@ -2503,9 +2541,31 @@ class SurveillanceApp {
         return;
       }
 
+      if (g.unchanged && this._lastGalleryState === this.targetState && this._lastGallerySig !== null) {
+        this.galleryCountBadge.textContent = `${g.size} / ${g.max_size}`;
+        return;
+      }
+
+      if (g.unchanged && (!this._lastGalleryThumbs || (g.size > 0 && this._lastGalleryThumbs.length === 0))) {
+        g = await API.getGallery();
+        if (!g) return;
+      }
+
+      const thumbs = g.unchanged ? (this._lastGalleryThumbs || []) : (g.thumbnails || []);
+      if (!g.unchanged) {
+        this._lastGalleryThumbs = thumbs;
+      }
+      const gallerySig = `${this.targetState}:${g.size}:${g.manual_count}:${g.auto_count}:${thumbs.map(t => `${t.entry_id}:${t.timestamp_ms}`).join('|')}`;
+      if (gallerySig === this._lastGallerySig) {
+        this.galleryCountBadge.textContent = `${g.size} / ${g.max_size}`;
+        return;
+      }
+      this._lastGallerySig = gallerySig;
+      this._lastGalleryState = this.targetState;
+
       this.galleryCountBadge.textContent = `${g.size} / ${g.max_size}`;
 
-      if (!g.thumbnails || g.thumbnails.length === 0) {
+      if (thumbs.length === 0) {
         this.galleryCardsList.innerHTML = `
           <div class="gallery-empty-state">
             <div class="empty-icon">&#128100;</div>
@@ -2517,7 +2577,7 @@ class SurveillanceApp {
       }
 
       if (this.targetState === 'UNSELECTED') {
-        const items = [...g.thumbnails].reverse();
+        const items = [...thumbs].reverse();
         this.galleryCardsList.innerHTML = `
           <div class="gallery-empty-state" style="border: 1px solid rgba(0, 242, 254, 0.3); background: rgba(0, 242, 254, 0.05); margin-bottom: 12px; height: auto; padding: 16px;">
             <div class="empty-icon" style="color: #00f2fe;">&#128100;</div>
@@ -2536,7 +2596,7 @@ class SurveillanceApp {
       }
 
       // Reverse list to show newest appearances at top
-      const items = [...g.thumbnails].reverse();
+      const items = [...thumbs].reverse();
       this.galleryCardsList.innerHTML = items.map((thumb) => this.renderGalleryCard(thumb)).join('');
 
       // Wire up crop delete buttons (Hypothesis A fix)

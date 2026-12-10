@@ -2,6 +2,7 @@
 
 from importlib import metadata
 import logging
+import os
 import subprocess
 import sys
 from typing import Optional, Tuple
@@ -64,6 +65,9 @@ def _ensure_package(package_name: str, min_version: Optional[str] = None) -> Non
 
 def ensure_technologies(config: AppConfig) -> None:
     """Dynamically checks configured dependencies and installs only missing/outdated packages."""
+    if os.environ.get("ARGUS_BOOTSTRAPPED") == "1":
+        logger.debug("Skipping redundant dependency verification (already verified by bootstrapper).")
+        return
     logger.info("Verifying dynamic dependencies based on configuration...")
 
     # 1. Object Detection Dependencies

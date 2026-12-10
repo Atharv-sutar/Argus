@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import Any, Dict, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 
@@ -35,21 +35,35 @@ class ContinuousRecordingManager:
         self.enabled = enabled
         self.output_dir = Path(output_dir)
         self.segment_duration_s = segment_duration_s
+        self._max_storage_gb = max_storage_gb
+        self._max_age_days = max_age_days
+        self._cleanup_interval_s = cleanup_interval_s
 
-        self.index = SegmentIndex(db_path=str(self.output_dir / "segments.db"))
-        self.retention = RetentionManager(
-            segment_index=self.index,
-            output_dir=str(self.output_dir),
-            max_storage_gb=max_storage_gb,
-            max_age_days=max_age_days,
-            cleanup_interval_s=cleanup_interval_s,
-        )
-
+        self._index: Optional[SegmentIndex] = None
+        self._retention: Optional[RetentionManager] = None
         self._writers: Dict[str, SegmentWriter] = {}
         self._lock = threading.Lock()
 
         if self.enabled:
             self.retention.start()
+
+    @property
+    def index(self) -> SegmentIndex:
+        if self._index is None:
+            self._index = SegmentIndex(db_path=str(self.output_dir / "segments.db"))
+        return self._index
+
+    @property
+    def retention(self) -> RetentionManager:
+        if self._retention is None:
+            self._retention = RetentionManager(
+                segment_index=self.index,
+                output_dir=str(self.output_dir),
+                max_storage_gb=self._max_storage_gb,
+                max_age_days=self._max_age_days,
+                cleanup_interval_s=self._cleanup_interval_s,
+            )
+        return self._retention
 
     def is_eligible_source(self, source_type: Union[SourceType, str]) -> bool:
         """
@@ -123,11 +137,21 @@ class ContinuousRecordingManager:
                 writer.stop()
             self._writers.clear()
 
-        self.retention.stop()
+        if self._retention is not None:
+            self._retention.stop()
         logger.info("[RECORDING] All continuous recording writers stopped")
 
     def get_storage_stats(self) -> Dict[str, Any]:
         """Returns runtime storage and recording telemetry."""
+        if not self.enabled and self._index is None:
+            return {
+                "enabled": self.enabled,
+                "active_cameras": [],
+                "total_segments": 0,
+                "storage_used_bytes": 0,
+                "storage_used_mb": 0.0,
+                "storage_used_gb": 0.0,
+            }
         total_bytes = self.index.get_total_storage_bytes()
         return {
             "enabled": self.enabled,

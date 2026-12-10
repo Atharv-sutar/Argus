@@ -81,6 +81,10 @@ class ForensicClipRecorder:
         self._target_fps = target_fps
         self._resolution = resolution
         self._max_memory_frames = max_memory_frames
+        # Cap uncompressed BGR frame buffer to ~256 MB RAM before incremental disk spill
+        frame_bytes = max(1, int(resolution[0]) * int(resolution[1]) * 3)
+        ram_cap_frames = max(30, int((256 * 1024 * 1024) // frame_bytes))
+        self._effective_max_frames = max(2, min(int(max_memory_frames), ram_cap_frames))
 
         self._is_recording: bool = False
         self._frames_buffer: List[np.ndarray] = []
@@ -191,8 +195,8 @@ class ForensicClipRecorder:
                 self._frame_count += 1
                 self._current_camera_id = camera_id
 
-                # Spill to disk if buffer exceeds memory limit
-                if len(self._frames_buffer) >= self._max_memory_frames:
+                # Spill to disk if buffer exceeds bounded memory budget
+                if len(self._frames_buffer) >= self._effective_max_frames:
                     self._spill_to_disk()
 
         except Exception as e:
@@ -311,6 +315,8 @@ class ForensicClipRecorder:
             self._frames_buffer.clear()
             self._frame_count = 0
             self._spill_frame_count = 0
+            self._target_track_id = None
+            self._current_camera_id = ""
             self._cleanup_spill()
             logger.info("[FORENSIC] Recording discarded.")
 
@@ -413,7 +419,8 @@ class ForensicClipRecorder:
             font, 0.6, (100, 110, 120), 1, cv2.LINE_AA,
         )
 
-        return [card.copy() for _ in range(max(1, duration_frames))]
+        # State cards are read-only once rendered; reuse reference instead of N full-frame copies.
+        return [card] * max(1, duration_frames)
 
     def _spill_to_disk(self) -> None:
         """Flush oldest frames from memory to a temporary video file."""

@@ -33,7 +33,7 @@ class SegmentWriter:
         fps: float = 20.0,
         resolution: Tuple[int, int] = (1280, 720),
         segment_index: Optional[SegmentIndex] = None,
-        max_queue_size: int = 60,
+        max_queue_size: int = 20,
         queue_size: Optional[int] = None,
     ) -> None:
         self.camera_id = camera_id

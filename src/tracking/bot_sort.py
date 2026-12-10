@@ -46,6 +46,8 @@ class CameraMotionCompensator:
     def __init__(self, method: str = "sparseOptFlow") -> None:
         self.method = method.lower()
         self.prev_gray: Optional[np.ndarray] = None
+        self._orb = cv2.ORB_create(nfeatures=300) if self.method == "orb" else None
+        self._bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True) if self.method == "orb" else None
 
     def reset(self) -> None:
         self.prev_gray = None
@@ -104,13 +106,11 @@ class CameraMotionCompensator:
                                 M[0, 2] /= scale
                                 M[1, 2] /= scale
 
-            elif self.method == "orb":
-                orb = cv2.ORB_create(nfeatures=300)
-                kp1, des1 = orb.detectAndCompute(self.prev_gray, None)
-                kp2, des2 = orb.detectAndCompute(curr_gray, None)
+            elif self.method == "orb" and self._orb is not None and self._bf is not None:
+                kp1, des1 = self._orb.detectAndCompute(self.prev_gray, None)
+                kp2, des2 = self._orb.detectAndCompute(curr_gray, None)
                 if des1 is not None and des2 is not None and len(kp1) >= 8 and len(kp2) >= 8:
-                    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-                    matches = bf.match(des1, des2)
+                    matches = self._bf.match(des1, des2)
                     if len(matches) >= 8:
                         src_pts = np.float32([kp1[m.queryIdx].pt for m in matches]).reshape(-1, 1, 2)
                         dst_pts = np.float32([kp2[m.trainIdx].pt for m in matches]).reshape(-1, 1, 2)
@@ -179,36 +179,38 @@ class BoTSORTKalmanFilter:
 
     def predict(self, mean: np.ndarray, covariance: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Run Kalman prediction step."""
-        std_pos = [
-            self._std_weight_position * mean[2],
-            self._std_weight_position * mean[3],
-            self._std_weight_position * mean[2],
-            self._std_weight_position * mean[3],
-        ]
-        std_vel = [
-            self._std_weight_velocity * mean[2],
-            self._std_weight_velocity * mean[3],
-            self._std_weight_velocity * mean[2],
-            self._std_weight_velocity * mean[3],
-        ]
-        motion_cov = np.diag(np.square(np.concatenate([std_pos, std_vel]))).astype(np.float32)
+        w = float(mean[2])
+        h = float(mean[3])
+        pw = (self._std_weight_position * w) ** 2
+        ph = (self._std_weight_position * h) ** 2
+        vw = (self._std_weight_velocity * w) ** 2
+        vh = (self._std_weight_velocity * h) ** 2
 
         predicted_mean = np.dot(self.F, mean)
-        predicted_covariance = np.dot(np.dot(self.F, covariance), self.F.T) + motion_cov
+        predicted_covariance = np.dot(np.dot(self.F, covariance), self.F.T)
+        predicted_covariance[0, 0] += pw
+        predicted_covariance[1, 1] += ph
+        predicted_covariance[2, 2] += pw
+        predicted_covariance[3, 3] += ph
+        predicted_covariance[4, 4] += vw
+        predicted_covariance[5, 5] += vh
+        predicted_covariance[6, 6] += vw
+        predicted_covariance[7, 7] += vh
         return predicted_mean, predicted_covariance
 
     def project(self, mean: np.ndarray, covariance: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Project state distribution to measurement space."""
-        std = [
-            self._std_weight_position * mean[2],
-            self._std_weight_position * mean[3],
-            self._std_weight_position * mean[2],
-            self._std_weight_position * mean[3],
-        ]
-        innovation_cov = np.diag(np.square(std)).astype(np.float32)
+        w = float(mean[2])
+        h = float(mean[3])
+        pw = (self._std_weight_position * w) ** 2
+        ph = (self._std_weight_position * h) ** 2
 
         mean_projected = np.dot(self.H, mean)
-        covariance_projected = np.dot(np.dot(self.H, covariance), self.H.T) + innovation_cov
+        covariance_projected = np.dot(np.dot(self.H, covariance), self.H.T)
+        covariance_projected[0, 0] += pw
+        covariance_projected[1, 1] += ph
+        covariance_projected[2, 2] += pw
+        covariance_projected[3, 3] += ph
         return mean_projected, covariance_projected
 
     def update(

@@ -6,13 +6,37 @@ UNUSED:
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
+import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
+
+_NVML_LOCK = threading.Lock()
+_NVML_INITIALIZED = False
+_NVML_FAILED = False
+_GPU_MEM_CACHE: Dict[int, Tuple[float, Tuple[float, float, float]]] = {}
+_GPU_MEM_CACHE_TTL_S = 0.5
+
+
+def _shutdown_nvml() -> None:
+    global _NVML_INITIALIZED
+    with _NVML_LOCK:
+        if _NVML_INITIALIZED:
+            try:
+                import pynvml
+                pynvml.nvmlShutdown()
+            except Exception:
+                pass
+            _NVML_INITIALIZED = False
+
+
+atexit.register(_shutdown_nvml)
 
 
 @dataclass(frozen=True)
@@ -310,21 +334,34 @@ def _probe_tensorrt_available(ort_providers: Sequence[str]) -> bool:
 
 
 def get_gpu_memory_info(device_index: int = 0) -> Tuple[float, float, float]:
-    """Return (used_mb, total_mb, free_mb) across all GPU runtimes via NVML with PyTorch fallback."""
-    try:
-        import pynvml
-        pynvml.nvmlInit()
-        try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
-            info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            used = float(info.used) / (1024.0 * 1024.0)
-            total = float(info.total) / (1024.0 * 1024.0)
-            free = float(info.free) / (1024.0 * 1024.0)
-            return used, total, free
-        finally:
-            pynvml.nvmlShutdown()
-    except Exception:
-        pass
+    """Return (used_mb, total_mb, free_mb) across all GPU runtimes via persistent NVML with PyTorch fallback."""
+    global _NVML_INITIALIZED, _NVML_FAILED
+    now = time.monotonic()
+
+    with _NVML_LOCK:
+        cached = _GPU_MEM_CACHE.get(device_index)
+        if cached is not None and (now - cached[0]) < _GPU_MEM_CACHE_TTL_S:
+            return cached[1]
+
+        if not _NVML_FAILED:
+            try:
+                import pynvml
+
+                if not _NVML_INITIALIZED:
+                    pynvml.nvmlInit()
+                    _NVML_INITIALIZED = True
+                handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
+                info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                used = float(info.used) / (1024.0 * 1024.0)
+                total = float(info.total) / (1024.0 * 1024.0)
+                free = float(info.free) / (1024.0 * 1024.0)
+                result = (used, total, free)
+                _GPU_MEM_CACHE[device_index] = (now, result)
+                return result
+            except ImportError:
+                _NVML_FAILED = True
+            except Exception:
+                _NVML_INITIALIZED = False
 
     try:
         import torch
@@ -333,7 +370,10 @@ def get_gpu_memory_info(device_index: int = 0) -> Tuple[float, float, float]:
             total = float(props.total_memory) / (1024.0 * 1024.0)
             used = float(torch.cuda.memory_allocated(device_index)) / (1024.0 * 1024.0)
             free = max(0.0, total - used)
-            return used, total, free
+            result = (used, total, free)
+            with _NVML_LOCK:
+                _GPU_MEM_CACHE[device_index] = (now, result)
+            return result
     except Exception:
         pass
     return 0.0, 0.0, 0.0

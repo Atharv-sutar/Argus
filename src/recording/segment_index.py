@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ class SegmentIndex:
         self._init_db()
 
     def _init_db(self) -> None:
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS segments (
@@ -61,7 +62,7 @@ class SegmentIndex:
         else:
             created_at_str = str(created_at)
 
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO segments (
@@ -87,7 +88,7 @@ class SegmentIndex:
 
     def delete_segment(self, segment_id: str) -> bool:
         """Removes a segment from the database."""
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.execute("DELETE FROM segments WHERE segment_id = ?;", (segment_id,))
             conn.commit()
             return cursor.rowcount > 0
@@ -121,7 +122,7 @@ class SegmentIndex:
         query += " ORDER BY start_time_ms ASC LIMIT ?;"
         params.append(limit)
 
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(query, params).fetchall()
             return [dict(row) for row in rows]
@@ -131,21 +132,21 @@ class SegmentIndex:
 
     def get_total_storage_bytes(self) -> int:
         """Returns total bytes across all recorded segments in the index."""
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.execute("SELECT SUM(file_size_bytes) FROM segments;")
             val = cursor.fetchone()[0]
             return int(val) if val is not None else 0
 
     def get_segment_count(self) -> int:
         """Returns total number of recorded segments."""
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.execute("SELECT COUNT(*) FROM segments;")
             val = cursor.fetchone()[0]
             return int(val) if val is not None else 0
 
     def get_oldest_segments(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Returns the oldest segments ordered by creation time."""
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM segments ORDER BY start_time_ms ASC, created_at ASC LIMIT ?;",
@@ -167,7 +168,7 @@ class SegmentIndex:
         else:
             cutoff_iso = str(c)
 
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM segments WHERE created_at < ? ORDER BY created_at ASC;",
