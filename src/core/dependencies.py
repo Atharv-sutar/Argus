@@ -105,6 +105,15 @@ def ensure_technologies(config: AppConfig) -> None:
                 has_gpu_ort = False
             if not has_gpu_ort:
                 if _has_cuda_hardware(config):
+                    try:
+                        metadata.version("onnxruntime")
+                        subprocess.call(
+                            [sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    except metadata.PackageNotFoundError:
+                        pass
                     _ensure_package("onnxruntime-gpu")
                 else:
                     _ensure_package("onnxruntime")

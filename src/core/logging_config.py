@@ -37,7 +37,15 @@ def setup_logging(
     for handler in list(root_logger.handlers):
         root_logger.removeHandler(handler)
 
-    # 1. Console Handler (Clean, terminal-friendly)
+    # 1. Console Handler (Clean, terminal-friendly, UTF-8 safe on legacy Windows consoles)
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            try:
+                sys.stdout.reconfigure(errors="replace")
+            except Exception:
+                pass
     console_formatter = logging.Formatter(
         fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",

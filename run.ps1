@@ -10,6 +10,8 @@
 # ============================================================
 
 $ErrorActionPreference = "Continue"
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 
 function Wait-IfInteractiveOnError {
     param([int]$ExitCode = 1)
@@ -24,14 +26,14 @@ function Wait-IfInteractiveOnError {
 function Unblock-RepoScripts {
     param([string]$RootDir)
     try {
-        Get-ChildItem -Path $RootDir -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+        Get-ChildItem -LiteralPath $RootDir -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
         $scriptsDir = Join-Path $RootDir "scripts"
-        if (Test-Path $scriptsDir) {
-            Get-ChildItem -Path $scriptsDir -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $scriptsDir) {
+            Get-ChildItem -LiteralPath $scriptsDir -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
         }
         $venvScripts = Join-Path $RootDir ".venv\Scripts"
-        if (Test-Path $venvScripts) {
-            Get-ChildItem -Path $venvScripts -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $venvScripts) {
+            Get-ChildItem -LiteralPath $venvScripts -Filter "*.ps1" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
         }
     } catch {}
 }
@@ -69,12 +71,16 @@ function Ensure-PowerShellScriptPolicy {
 }
 
 function Test-WorkingPython {
-    param([string]$ExePath)
+    param(
+        [string]$ExePath,
+        [switch]$AllowNewer
+    )
     if (-not $ExePath) { return $false }
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
     if ($ExePath -match '[\\/]Microsoft[\\/]WindowsApps[\\/]') { return $false }
+    $verCheck = if ($AllowNewer) { "sys.version_info >= (3, 10)" } else { "(3, 10) <= sys.version_info < (3, 13)" }
     try {
-        & $ExePath -c "import sys, venv, ensurepip; raise SystemExit(0 if sys.version_info >= (3, 10) else 2)" 2>$null
+        & $ExePath -c "import sys, venv, ensurepip; raise SystemExit(0 if $verCheck else 2)" 2>$null
         return ($LASTEXITCODE -eq 0)
     } catch {
         return $false
@@ -100,16 +106,18 @@ function Test-HealthyVenv {
             return $false
         }
     }
-    return (Test-WorkingPython $venvPy)
+    return (Test-WorkingPython $venvPy -AllowNewer)
 }
 
 function Find-HostPython {
+    param([switch]$AllowNewer)
     $candidates = New-Object System.Collections.Generic.List[string]
 
-    # 1. Windows 'py' launcher (prefer Python 3.12 / 3.11 / 3.10 for cleanest binary ML wheels)
+    # 1. Windows 'py' launcher (prefer Python 3.12 / 3.11 / 3.10 for cleanest binary ML/CUDA wheels)
     $pyLauncher = Get-Command "py" -ErrorAction SilentlyContinue
     if ($pyLauncher) {
-        foreach ($ver in @("-3.12", "-3.11", "-3.10", "-3")) {
+        $vers = if ($AllowNewer) { @("-3.12", "-3.11", "-3.10", "-3") } else { @("-3.12", "-3.11", "-3.10") }
+        foreach ($ver in $vers) {
             try {
                 $exe = & $pyLauncher.Source $ver -c "import sys; print(sys.executable)" 2>$null
                 if ($LASTEXITCODE -eq 0 -and $exe) {
@@ -120,7 +128,7 @@ function Find-HostPython {
     }
 
     # 2. Standard per-user and system-wide Python install locations
-    $roots = @($env:LocalAppData, $env:ProgramFiles, ${env:ProgramFiles(x86)}, "C:")
+    $roots = @($env:LocalAppData, $env:ProgramFiles, ${env:ProgramFiles(x86)}, "C:\")
     foreach ($root in $roots) {
         if (-not $root) { continue }
         foreach ($sub in @(
@@ -150,7 +158,7 @@ function Find-HostPython {
     }
 
     foreach ($cand in ($candidates | Select-Object -Unique)) {
-        if (Test-WorkingPython $cand) {
+        if (Test-WorkingPython $cand -AllowNewer:$AllowNewer) {
             return $cand
         }
     }
@@ -176,9 +184,9 @@ try {
         $hostPython = Find-HostPython
 
         if (-not $hostPython) {
-            Write-Host "[ARGUS] No compatible Python 3.10+ interpreter found on this system." -ForegroundColor Yellow
             $wingetCmd = Get-Command "winget" -ErrorAction SilentlyContinue
             if ($wingetCmd) {
+                Write-Host "[ARGUS] Python 3.10-3.12 (recommended for ML/CUDA wheels) was not found." -ForegroundColor Yellow
                 $doInstall = $true
                 if (-not [Console]::IsInputRedirected -and -not $env:ARGUS_NON_INTERACTIVE) {
                     $ans = Read-Host "[ARGUS] Install Python 3.12 automatically via winget? [Y/n]"
@@ -186,7 +194,7 @@ try {
                 }
                 if ($doInstall) {
                     Write-Host "[ARGUS] Installing Python 3.12 via Windows Package Manager (winget)..." -ForegroundColor Cyan
-                    & $wingetCmd.Source install Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
+                    & $wingetCmd.Source install --id Python.Python.3.12 -e --silent --accept-package-agreements --accept-source-agreements
                     # Reload Machine + User PATH so newly installed Python is visible in this shell
                     $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
                     $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
@@ -197,8 +205,16 @@ try {
         }
 
         if (-not $hostPython) {
-            Write-Host "[CRITICAL] Could not find or install Python 3.10+." -ForegroundColor Red
-            Write-Host "           Please install Python 3.11 or 3.12 from https://www.python.org/downloads/ (check 'Add python.exe to PATH'), then re-run." -ForegroundColor Yellow
+            $fallbackPython = Find-HostPython -AllowNewer
+            if ($fallbackPython) {
+                Write-Host "[WARNING] Using Python 3.13+ fallback ($fallbackPython). Some CUDA/ML wheels may require Python 3.10-3.12." -ForegroundColor Yellow
+                $hostPython = $fallbackPython
+            }
+        }
+
+        if (-not $hostPython) {
+            Write-Host "[CRITICAL] Could not find or install Python 3.10-3.12." -ForegroundColor Red
+            Write-Host "           Please install Python 3.12 from https://www.python.org/downloads/ (check 'Add python.exe to PATH'), then re-run." -ForegroundColor Yellow
             Wait-IfInteractiveOnError -ExitCode 1
             exit 1
         }
@@ -211,7 +227,7 @@ try {
 
         Write-Host "[ARGUS] Creating project virtual environment at '$venvDir'..." -ForegroundColor Cyan
         & $hostPython -m venv $venvDir
-        if ($LASTEXITCODE -ne 0 -or -not (Test-WorkingPython $venvPython)) {
+        if ($LASTEXITCODE -ne 0 -or -not (Test-WorkingPython $venvPython -AllowNewer)) {
             throw "Failed to create virtual environment (.venv) using '$hostPython' (exit=$LASTEXITCODE)."
         }
         $activePython = $venvPython

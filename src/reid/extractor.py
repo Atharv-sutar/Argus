@@ -26,6 +26,19 @@ from src.inference.device import (
 )
 
 logger = logging.getLogger(__name__)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resolve_model_artifact(path_str: str) -> Optional[Path]:
+    """Locate a model artifact relative to either CWD or the repository root."""
+    cand = Path(path_str)
+    if cand.is_file():
+        return cand
+    if not cand.is_absolute():
+        anchored = _REPO_ROOT / cand
+        if anchored.is_file():
+            return anchored
+    return None
 
 # Precomputed ImageNet BGR->RGB normalization constants: x * scale + bias == (x/255 - mean)/std
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -121,7 +134,7 @@ def get_reid_model_catalog(hardware_profile: Optional[HardwareProfile] = None) -
         mid = spec["id"]
         # Only advertise person_reid_youtu if its weights file is present locally
         cands = spec.get("onnx_candidates", ())
-        if cands and not any(Path(c).is_file() for c in cands):
+        if cands and not any(_resolve_model_artifact(c) is not None for c in cands):
             continue
         options.append({
             "id": mid,
@@ -213,16 +226,16 @@ class PyTorchReIDExtractor(BaseReID):
                 spec = REID_MODEL_REGISTRY.get(self.model_name)
                 if spec and spec.get("onnx_candidates"):
                     for p_str in spec["onnx_candidates"]:
-                        p = Path(p_str)
-                        if p.is_file():
+                        p = _resolve_model_artifact(p_str)
+                        if p is not None:
                             candidate_path = str(p)
                             dim = int(spec.get("feature_dim", 768))
                             norm_name = spec["id"]
                             break
                 elif self.model_name in ("youtu", "person_reid_youtu"):
                     for p_str in REID_MODEL_REGISTRY["person_reid_youtu"]["onnx_candidates"]:
-                        p = Path(p_str)
-                        if p.is_file():
+                        p = _resolve_model_artifact(p_str)
+                        if p is not None:
                             candidate_path = str(p)
                             dim = 768
                             norm_name = "person_reid_youtu"
@@ -231,12 +244,12 @@ class PyTorchReIDExtractor(BaseReID):
                 # 2. Check for explicit or fallback OSNet engine/onnx
                 if candidate_path is None and "osnet" in self.model_name:
                     norm_name = "osnet_x1_0" if "x1_0" in self.model_name else "osnet_x0_25"
-                    engine_path = Path("models") / f"{norm_name}.engine"
-                    onnx_path = Path("models") / f"{norm_name}.onnx"
-                    if engine_path.is_file() and self.hardware_profile.device_type == "cuda":
+                    engine_path = _resolve_model_artifact(f"models/{norm_name}.engine")
+                    onnx_path = _resolve_model_artifact(f"models/{norm_name}.onnx")
+                    if engine_path is not None and self.hardware_profile.device_type == "cuda":
                         candidate_path = str(engine_path)
                         dim = 512
-                    elif onnx_path.is_file():
+                    elif onnx_path is not None:
                         candidate_path = str(onnx_path)
                         dim = 512
 

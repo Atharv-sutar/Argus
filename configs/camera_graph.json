@@ -3,7 +3,7 @@
   "cameras": [
     {
       "camera_id": "cam_0",
-      "name": "ACER HD User Facing",
+      "name": "Primary Camera",
       "source": 0,
       "source_type": "webcam",
       "enabled": true,
@@ -12,20 +12,20 @@
       "floor": null,
       "zone": null,
       "group": null,
-      "description": null
+      "description": "Default local webcam (device index 0)"
     },
     {
       "camera_id": "cam_1",
-      "name": "EOS Webcam Utility",
+      "name": "Secondary Camera",
       "source": 1,
       "source_type": "webcam",
-      "enabled": true,
+      "enabled": false,
       "position_x": 480.0,
       "position_y": 160.0,
       "floor": null,
       "zone": null,
       "group": null,
-      "description": null
+      "description": "Optional secondary webcam (enable when connected)"
     }
   ],
   "edges": [

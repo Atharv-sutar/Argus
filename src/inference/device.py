@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _NVML_LOCK = threading.Lock()
 _NVML_INITIALIZED = False
@@ -155,11 +156,12 @@ def _get_system_ram_gb() -> float:
 
 def _pick_default_reid_model(vram_gb: float, device_type: str) -> str:
     # Prefer the high-separation Youtu ONNX backbone when bundled locally, otherwise scale OSNet capacity.
-    for path in (
+    rel_candidates = (
         Path("src/reid/backbones/person_reid_youtu_2021nov.onnx"),
         Path("models/person_reid_youtu_2021nov.onnx"),
-    ):
-        if path.is_file():
+    )
+    for rel_path in rel_candidates:
+        if rel_path.is_file() or (_REPO_ROOT / rel_path).is_file():
             return "person_reid_youtu"
     if device_type == "cuda" and vram_gb >= 6.0:
         return "osnet_x1_0"
@@ -486,7 +488,7 @@ def resolve_detector_model_for_profile(
     if requested_model and requested_model.lower().strip() != "auto":
         return requested_model
 
-    dirs: List[Path] = [Path("."), Path("models")]
+    dirs: List[Path] = [Path("."), Path("models"), _REPO_ROOT, _REPO_ROOT / "models"]
     if search_dirs:
         dirs.extend(search_dirs)
     try:

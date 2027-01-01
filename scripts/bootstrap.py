@@ -11,6 +11,7 @@ Pre-flight runner that automatically:
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import traceback
+import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -42,6 +44,34 @@ PYTORCH_CUDA_INDEXES: Tuple[str, ...] = (
     "https://download.pytorch.org/whl/cu121",
 )
 
+PYTORCH_BLACKWELL_CUDA_INDEXES: Tuple[str, ...] = (
+    "https://download.pytorch.org/whl/cu128",
+    "https://download.pytorch.org/whl/cu124",
+    "https://download.pytorch.org/whl/cu121",
+)
+
+YOUTU_REID_FILENAME = "person_reid_youtu_2021nov.onnx"
+YOUTU_REID_SHA256 = "0579683334d4b9440221606dcb461656dd0dc64143b18f48faedaced9b4f580d"
+YOUTU_REID_MIN_BYTES = 100_000_000
+YOUTU_REID_URLS: Tuple[str, ...] = (
+    "https://huggingface.co/opencv/person_reid_youtureid/resolve/main/person_reid_youtu_2021nov.onnx",
+    "https://github.com/opencv/opencv_zoo/raw/main/models/person_reid_youtureid/person_reid_youtu_2021nov.onnx",
+)
+
+
+def _configure_utf8_stdio() -> None:
+    """Prevent UnicodeEncodeError on legacy Windows console code pages (e.g. cp1252)."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                try:
+                    stream.reconfigure(errors="replace")
+                except Exception:
+                    pass
+
 
 def print_banner() -> None:
     print("=" * 68)
@@ -60,11 +90,44 @@ def _cpu_forced_in_args() -> bool:
     return False
 
 
-def detect_nvidia_gpu() -> Optional[str]:
-    """Return NVIDIA GPU name if an active NVIDIA driver/GPU is present on host."""
+def _parse_compute_cap(raw: str) -> Optional[Tuple[int, int]]:
+    text = (raw or "").strip()
+    if not text or "." not in text:
+        return None
+    parts = text.split(".", 1)
+    try:
+        return int(parts[0].strip()), int(parts[1].strip())
+    except ValueError:
+        return None
+
+
+def _cuda_wheel_indexes(compute_cap: Optional[Tuple[int, int]] = None) -> Tuple[str, ...]:
+    """Select PyTorch CUDA wheel indexes suited to the detected GPU architecture."""
+    if compute_cap is not None and compute_cap[0] >= 10:
+        return PYTORCH_BLACKWELL_CUDA_INDEXES
+    return PYTORCH_CUDA_INDEXES
+
+
+def detect_nvidia_gpu_info() -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
+    """Return (gpu_name, compute_cap) if an active NVIDIA driver/GPU is present on host."""
     smi = shutil.which("nvidia-smi")
     if not smi:
-        return None
+        return None, None
+    try:
+        res = subprocess.run(
+            [smi, "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            first = res.stdout.strip().splitlines()[0].strip()
+            if "," in first:
+                name_part, cc_part = first.rsplit(",", 1)
+                return name_part.strip() or None, _parse_compute_cap(cc_part)
+            return first, None
+    except Exception:
+        pass
     try:
         res = subprocess.run(
             [smi, "--query-gpu=name", "--format=csv,noheader"],
@@ -73,10 +136,16 @@ def detect_nvidia_gpu() -> Optional[str]:
             timeout=5,
         )
         if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip().splitlines()[0].strip()
+            return res.stdout.strip().splitlines()[0].strip(), None
     except Exception:
         pass
-    return None
+    return None, None
+
+
+def detect_nvidia_gpu() -> Optional[str]:
+    """Return NVIDIA GPU name if an active NVIDIA driver/GPU is present on host."""
+    gpu_name, _ = detect_nvidia_gpu_info()
+    return gpu_name
 
 
 def _is_venv_healthy(venv_dir: Path, venv_python: Path) -> bool:
@@ -141,6 +210,8 @@ def check_and_switch_venv() -> None:
         env = dict(os.environ)
         env["ARGUS_VENV_RESPAWNED"] = "1"
         env["VIRTUAL_ENV"] = str(venv_dir)
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
         cmd = [str(venv_python), str(__file__)] + sys.argv[1:]
         proc = subprocess.Popen(cmd, env=env)
         try:
@@ -224,7 +295,7 @@ def _torch_needs_cuda_install(gpu_name: Optional[str], cpu_forced: bool) -> Tupl
 
 def ensure_dependencies() -> bool:
     """Install/upgrade dependencies in GPU-safe order (CUDA torch before ultralytics)."""
-    gpu_name = detect_nvidia_gpu()
+    gpu_name, gpu_cc = detect_nvidia_gpu_info()
     cpu_forced = _cpu_forced_in_args()
     want_cuda = bool(gpu_name and not cpu_forced)
 
@@ -233,7 +304,10 @@ def ensure_dependencies() -> bool:
         pkg for mod_name, pkg in CORE_DEPENDENCIES.items() if not _can_import(mod_name)
     ]
 
-    need_ort_gpu = want_cuda and _package_version("onnxruntime-gpu") is None
+    has_ort_cpu = _package_version("onnxruntime") is not None
+    has_ort_gpu = _package_version("onnxruntime-gpu") is not None
+    ort_conflict = want_cuda and has_ort_cpu and has_ort_gpu
+    need_ort_gpu = want_cuda and ((not has_ort_gpu) or ort_conflict)
     need_ort_cpu = (not want_cuda) and (not _can_import("onnxruntime"))
     need_nvml = want_cuda and _package_version("nvidia-ml-py") is None
 
@@ -249,12 +323,13 @@ def ensure_dependencies() -> bool:
 
     if need_torch:
         print("\n" + "-" * 68)
-        mode_str = f"CUDA GPU ({gpu_name})" if torch_cuda else "CPU"
+        cc_str = f", cc {gpu_cc[0]}.{gpu_cc[1]}" if gpu_cc else ""
+        mode_str = f"CUDA GPU ({gpu_name}{cc_str})" if torch_cuda else "CPU"
         print(f"[ARGUS SELF-HEALING] Installing PyTorch & TorchVision for {mode_str}...")
         print("-" * 68)
         installed_torch = False
         if torch_cuda:
-            for idx_url in PYTORCH_CUDA_INDEXES:
+            for idx_url in _cuda_wheel_indexes(gpu_cc):
                 print(f"  -> Trying PyTorch CUDA wheel index: {idx_url}")
                 if _run_pip(
                     ["install", "--upgrade", "torch>=2.0.0", "torchvision>=0.15.0", "--index-url", idx_url]
@@ -282,9 +357,12 @@ def ensure_dependencies() -> bool:
     if need_ort_gpu:
         print("[ARGUS SELF-HEALING] Configuring onnxruntime-gpu for CUDA/TensorRT inference...")
         # Avoid CPU onnxruntime shadowing CUDA providers on Windows.
-        if _package_version("onnxruntime") is not None:
+        if has_ort_cpu:
             _run_pip(["uninstall", "-y", "onnxruntime"], quiet=True)
-        if not _run_pip(["install", "onnxruntime-gpu>=1.16.0"]):
+        ort_cmd = ["install", "onnxruntime-gpu>=1.16.0"]
+        if ort_conflict:
+            ort_cmd = ["install", "--force-reinstall", "onnxruntime-gpu>=1.16.0"]
+        if not _run_pip(ort_cmd):
             if not _can_import("onnxruntime"):
                 _run_pip(["install", "onnxruntime>=1.16.0"])
     elif need_ort_cpu:
@@ -323,10 +401,72 @@ def verify_hardware_acceleration() -> Optional[object]:
     return None
 
 
-def ensure_models_cached(hardware_profile: Optional[object] = None) -> None:
-    """Pre-warm recommended detector/ReID model weights once so first UI startup is fast."""
+def _download_file_verified(
+    urls: Tuple[str, ...],
+    dest_path: Path,
+    min_bytes: int = 1,
+    expected_sha256: Optional[str] = None,
+    timeout_s: float = 30.0,
+) -> bool:
+    """Atomically download a model artifact with size and optional SHA-256 verification."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+
+    for url in urls:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            print(f"  -> Fetching from {url}")
+            req = urllib.request.Request(url, headers={"User-Agent": "Argus-Bootstrapper/1.0"})
+            hasher = hashlib.sha256() if expected_sha256 else None
+            total = 0
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp, open(tmp_path, "wb") as out_f:
+                content_len_hdr = resp.headers.get("Content-Length")
+                expected_len = int(content_len_hdr) if (content_len_hdr and content_len_hdr.isdigit()) else 0
+                next_pct = 20
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
+                    total += len(chunk)
+                    if expected_len > 0:
+                        pct = int((total * 100) / expected_len)
+                        if pct >= next_pct and pct < 100:
+                            print(f"     {pct}% ({total / (1024 * 1024):.1f} / {expected_len / (1024 * 1024):.1f} MB)")
+                            next_pct += 20
+
+            if total < min_bytes:
+                raise ValueError(f"Downloaded file too small ({total} bytes < {min_bytes})")
+            if hasher is not None and expected_sha256:
+                digest = hasher.hexdigest().lower()
+                if digest != expected_sha256.lower():
+                    raise ValueError(f"SHA-256 mismatch (got {digest[:12]}..., expected {expected_sha256[:12]}...)")
+
+            os.replace(str(tmp_path), str(dest_path))
+            print(f"[ARGUS MODELS] Downloaded '{dest_path.name}' ({total / (1024 * 1024):.1f} MB).")
+            return True
+        except Exception as e:
+            print(f"[WARNING] Download attempt failed ({e}).")
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+    return False
+
+
+def ensure_models_cached(hardware_profile: Optional[object] = None) -> bool:
+    """Pre-warm recommended detector/ReID weights once so first startup is fast & accurate.
+
+    Returns True if the primary Youtu ReID ONNX backbone was freshly downloaded so callers
+    can refresh the resolved HardwareProfile.
+    """
     if os.environ.get("ARGUS_SKIP_MODEL_PREWARM") == "1" or "--map-ui" in sys.argv[1:]:
-        return
+        return False
+    downloaded_youtu = False
     try:
         sys.path.insert(0, str(REPO_DIR))
         os.chdir(str(REPO_DIR))
@@ -342,8 +482,8 @@ def ensure_models_cached(hardware_profile: Optional[object] = None) -> None:
         if not det_exists:
             try:
                 from ultralytics.utils import SETTINGS
-                wdir = Path(SETTINGS.get("weights_dir", ""))
-                if (wdir / Path(rec_det).name).is_file():
+                wdir_str = SETTINGS.get("weights_dir", "")
+                if wdir_str and (Path(wdir_str) / Path(rec_det).name).is_file():
                     det_exists = True
             except Exception:
                 pass
@@ -355,22 +495,33 @@ def ensure_models_cached(hardware_profile: Optional[object] = None) -> None:
             except Exception as e:
                 print(f"[WARNING] Could not pre-cache '{rec_det}' ({e}). Will use local/offline fallback.")
 
-        # 2. Pre-cache OSNet pretrained weights when bundled Youtu ONNX is absent (e.g. fresh GitHub ZIP)
+        # 2. Ensure primary high-accuracy Youtu ReID ONNX backbone is present (gitignored on fresh clones/ZIPs)
         youtu_paths = (
-            REPO_DIR / "src" / "reid" / "backbones" / "person_reid_youtu_2021nov.onnx",
-            REPO_DIR / "models" / "person_reid_youtu_2021nov.onnx",
+            REPO_DIR / "src" / "reid" / "backbones" / YOUTU_REID_FILENAME,
+            REPO_DIR / "models" / YOUTU_REID_FILENAME,
         )
+        if not any(p.is_file() for p in youtu_paths):
+            print(f"[ARGUS MODELS] Downloading primary ReID backbone '{YOUTU_REID_FILENAME}' (~102 MB)...")
+            downloaded_youtu = _download_file_verified(
+                YOUTU_REID_URLS,
+                youtu_paths[0],
+                min_bytes=YOUTU_REID_MIN_BYTES,
+                expected_sha256=YOUTU_REID_SHA256,
+            )
+
+        # 3. Pre-cache OSNet pretrained weights only if Youtu ONNX is still unavailable (e.g. offline)
         if not any(p.is_file() for p in youtu_paths):
             rec_reid = profile.recommended_reid_model
             if "osnet" in rec_reid:
                 try:
                     from src.reid.backbones.osnet import build_osnet
-                    print(f"[ARGUS MODELS] Verifying ReID weights cache for '{rec_reid}'...")
+                    print(f"[ARGUS MODELS] Offline fallback: verifying ReID weights cache for '{rec_reid}'...")
                     build_osnet(rec_reid, pretrained=True, require_pretrained=False)
                 except Exception as e:
                     print(f"[WARNING] Could not pre-cache '{rec_reid}' ({e}).")
     except Exception as e:
         print(f"[WARNING] Model pre-warm skipped: {e}")
+    return downloaded_youtu
 
 
 def launch_application() -> None:
@@ -407,6 +558,7 @@ def _extract_ui_port_from_args() -> Optional[int]:
 
 def main_bootstrap() -> None:
     try:
+        _configure_utf8_stdio()
         print_banner()
         check_and_switch_venv()
 
@@ -426,7 +578,8 @@ def main_bootstrap() -> None:
             sys.exit(1)
 
         hp_profile = verify_hardware_acceleration()
-        ensure_models_cached(hardware_profile=hp_profile)
+        if ensure_models_cached(hardware_profile=hp_profile):
+            hp_profile = verify_hardware_acceleration()
         launch_application()
     except KeyboardInterrupt:
         print("\n[ARGUS] Interrupted by user. Exiting cleanly.")
