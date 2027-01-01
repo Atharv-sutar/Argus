@@ -46,7 +46,7 @@ def test_ensure_technologies_installs_cpu_onnxruntime_when_cpu_requested(monkeyp
     import subprocess
     from src.core.dependencies import ensure_technologies
 
-    installed = {"ultralytics": "8.4.0", "torch": "2.5.0", "torchvision": "0.20.0", "scipy": "1.12.0", "faiss-cpu": "1.8.0", "onnx": "1.16.0", "nvidia-ml-py": "12.0.0"}
+    installed = {"ultralytics": "8.4.0", "torch": "2.10.0", "torchvision": "0.25.0", "scipy": "1.12.0", "faiss-cpu": "1.8.0", "onnx": "1.16.0", "nvidia-ml-py": "12.0.0"}
 
     def fake_version(pkg):
         if pkg not in installed:

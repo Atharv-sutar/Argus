@@ -82,8 +82,8 @@ def ensure_technologies(config: AppConfig) -> None:
     # 2. ReID Dependencies
     reid_model = config.reid.model_name.lower()
     if "osnet" in reid_model or "mobilenet" in reid_model or reid_model == "auto":
-        _ensure_package("torch", "2.0.0")
-        _ensure_package("torchvision", "0.15.0")
+        _ensure_package("torch", "2.10.0")
+        _ensure_package("torchvision", "0.25.0")
 
     # 3. Tracker Dependencies
     tracker_type = getattr(config.tracking, "tracker_type", "botsort").lower()

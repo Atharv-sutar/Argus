@@ -25,7 +25,12 @@ from src.multi_camera.ui_server import (
 from src.recording.retention_manager import RetentionManager
 from src.recording.segment_index import SegmentIndex
 from src.recording.segment_writer import SegmentWriter
-from src.reid.backbones.osnet import _load_pretrained_weights, osnet_x0_25
+from src.reid.backbones.osnet import (
+    OSNET_SHA256,
+    OSNET_URLS,
+    _load_pretrained_weights,
+    osnet_x0_25,
+)
 
 
 class _MockSocket:
@@ -379,6 +384,114 @@ def test_osnet_rejects_unsafe_pickle_checkpoint(tmp_path, monkeypatch):
     assert _CANARY_INVOKED is False
     assert report["ok"] is False
     assert report["loaded"] == 0
+
+
+def test_osnet_urls_all_have_sha256_pins():
+    assert OSNET_URLS
+    for model_key in OSNET_URLS:
+        digest = OSNET_SHA256.get(model_key, "")
+        assert len(digest) == 64
+        int(digest, 16)
+
+
+def test_osnet_rejects_tampered_and_unpinned_before_torch_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.hub, "get_dir", lambda: str(tmp_path))
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("src.reid.backbones.osnet.OSNET_URLS", {})
+
+    torch_load_calls = []
+
+    def _forbid_torch_load(*args, **kwargs):
+        torch_load_calls.append((args, kwargs))
+        raise AssertionError("torch.load must not be called for unpinned or tampered checkpoints")
+
+    monkeypatch.setattr(torch, "load", _forbid_torch_load)
+
+    # 1. Tampered local checkpoint for a pinned key
+    tampered = ckpt_dir / "osnet_x0_25_msmt17.pt"
+    tampered.write_bytes(b"corrupted-checkpoint-payload")
+    model = osnet_x0_25(pretrained=False)
+    report_tampered = _load_pretrained_weights(model, "osnet_x0_25_msmt17", require_pretrained=False)
+    assert report_tampered["ok"] is False
+    assert report_tampered["loaded"] == 0
+    assert torch_load_calls == []
+
+    # 2. Unpinned model key
+    unpinned = ckpt_dir / "osnet_unpinned.pt"
+    unpinned.write_bytes(b"arbitrary-bytes")
+    report_unpinned = _load_pretrained_weights(model, "osnet_unpinned", require_pretrained=False)
+    assert report_unpinned["ok"] is False
+    assert report_unpinned["loaded"] == 0
+    assert torch_load_calls == []
+
+
+def test_osnet_rejects_tampered_remote_download_before_torch_load(tmp_path, monkeypatch):
+    import hashlib
+    import urllib.request
+
+    monkeypatch.setattr(torch.hub, "get_dir", lambda: str(tmp_path))
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    good_bytes = b"expected-checkpoint-bytes"
+    tampered_bytes = b"attacker-checkpoint-bytes"
+    monkeypatch.setattr(
+        "src.reid.backbones.osnet.OSNET_SHA256",
+        {"osnet_x0_25_msmt17": hashlib.sha256(good_bytes).hexdigest()},
+    )
+    monkeypatch.setattr(
+        "src.reid.backbones.osnet.OSNET_URLS",
+        {"osnet_x0_25_msmt17": "https://example.invalid/osnet_x0_25_msmt17.pt"},
+    )
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = BytesIO(payload)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=60.0: _FakeResp(tampered_bytes))
+    monkeypatch.setattr(
+        torch,
+        "load",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("torch.load must not be called")),
+    )
+
+    model = osnet_x0_25(pretrained=False)
+    report = _load_pretrained_weights(model, "osnet_x0_25_msmt17", require_pretrained=False)
+    assert report["ok"] is False
+    assert report["loaded"] == 0
+    assert not (ckpt_dir / "osnet_x0_25_msmt17.pt").exists()
+    assert not (ckpt_dir / "osnet_x0_25_msmt17.pt.part").exists()
+
+
+def test_osnet_loads_matching_pinned_sha256_checkpoint(tmp_path, monkeypatch):
+    import hashlib
+
+    monkeypatch.setattr(torch.hub, "get_dir", lambda: str(tmp_path))
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("src.reid.backbones.osnet.OSNET_URLS", {})
+
+    ref_model = osnet_x0_25(pretrained=False)
+    ckpt_path = ckpt_dir / "osnet_x0_25_msmt17.pt"
+    torch.save(ref_model.state_dict(), ckpt_path)
+    digest = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+    monkeypatch.setattr("src.reid.backbones.osnet.OSNET_SHA256", {"osnet_x0_25_msmt17": digest})
+
+    target_model = osnet_x0_25(pretrained=False)
+    report = _load_pretrained_weights(target_model, "osnet_x0_25_msmt17", require_pretrained=True)
+    assert report["ok"] is True
+    assert report["loaded"] == report["expected"]
+    assert report["source"] == str(ckpt_path)
 
 
 def test_frontend_xss_sanitization_present():

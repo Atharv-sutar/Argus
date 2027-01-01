@@ -132,7 +132,7 @@ def test_bootstrap_cuda_arch_selection_and_verified_download(tmp_path):
     assert boot._parse_compute_cap("12.0") == (12, 0)
     assert boot._parse_compute_cap("") is None
     assert "cu128" in boot._cuda_wheel_indexes((12, 0))[0]
-    assert "cu124" in boot._cuda_wheel_indexes((8, 9))[0]
+    assert "cu126" in boot._cuda_wheel_indexes((8, 9))[0]
 
     payload = b"argus-test-model-bytes" * 16
     good_sha = hashlib.sha256(payload).hexdigest()

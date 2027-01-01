@@ -40,14 +40,12 @@ CORE_DEPENDENCIES: Dict[str, str] = {
 }
 
 PYTORCH_CUDA_INDEXES: Tuple[str, ...] = (
-    "https://download.pytorch.org/whl/cu124",
-    "https://download.pytorch.org/whl/cu121",
+    "https://download.pytorch.org/whl/cu126",
 )
 
 PYTORCH_BLACKWELL_CUDA_INDEXES: Tuple[str, ...] = (
     "https://download.pytorch.org/whl/cu128",
-    "https://download.pytorch.org/whl/cu124",
-    "https://download.pytorch.org/whl/cu121",
+    "https://download.pytorch.org/whl/cu126",
 )
 
 YOUTU_REID_FILENAME = "person_reid_youtu_2021nov.onnx"
@@ -332,12 +330,12 @@ def ensure_dependencies() -> bool:
             for idx_url in _cuda_wheel_indexes(gpu_cc):
                 print(f"  -> Trying PyTorch CUDA wheel index: {idx_url}")
                 if _run_pip(
-                    ["install", "--upgrade", "torch>=2.0.0", "torchvision>=0.15.0", "--index-url", idx_url]
+                    ["install", "--upgrade", "torch>=2.10.0", "torchvision>=0.25.0", "--index-url", idx_url]
                 ):
                     installed_torch = True
                     break
         if not installed_torch:
-            installed_torch = _run_pip(["install", "torch>=2.0.0", "torchvision>=0.15.0"])
+            installed_torch = _run_pip(["install", "torch>=2.10.0", "torchvision>=0.25.0"])
         if not installed_torch and not (_can_import("torch") and _can_import("torchvision")):
             print("[ERROR] Failed to install PyTorch/TorchVision.")
             return False

@@ -7,11 +7,14 @@ Reference:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
-from typing import List
+import os
+import urllib.request
+from typing import List, Optional
 import torch
 import torch.nn as nn
-from torch.hub import load_state_dict_from_url
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +24,14 @@ OSNET_URLS = {
     "osnet_x0_25_market": "https://huggingface.co/paulosantiago/osnet_x0_25_msmt17/resolve/main/osnet_x0_25_msmt17.pt",
     "osnet_x1_0_msmt17": "https://huggingface.co/paulosantiago/osnet_x1_0_msmt17/resolve/main/osnet_x1_0_msmt17.pt",
     "osnet_x1_0_market": "https://huggingface.co/paulosantiago/osnet_x1_0_msmt17/resolve/main/osnet_x1_0_msmt17.pt",
+}
+
+# Pinned SHA-256 digests verified prior to calling torch.load().
+OSNET_SHA256 = {
+    "osnet_x0_25_msmt17": "6f57607fed9f502b9efed546108132ee715df5a5b6e6932c6269bacb47f59f99",
+    "osnet_x0_25_market": "6f57607fed9f502b9efed546108132ee715df5a5b6e6932c6269bacb47f59f99",
+    "osnet_x1_0_msmt17": "b7d73dc67c016fd044e4027ff856019496392a7aca8fa0ed56d862a1632c1cf2",
+    "osnet_x1_0_market": "b7d73dc67c016fd044e4027ff856019496392a7aca8fa0ed56d862a1632c1cf2",
 }
 
 
@@ -232,33 +243,106 @@ class Conv7x7(nn.Module):
         return self.relu(self.bn(self.conv(x)))
 
 
+def _compute_file_sha256(path: str) -> str:
+    """Compute lowercase hexadecimal SHA-256 digest of a file."""
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def _verify_checkpoint_sha256(path: str, expected_sha256: str) -> bool:
+    """Verify a checkpoint file matches its pinned SHA-256 digest."""
+    expected = expected_sha256.strip().lower()
+    if not expected:
+        return False
+    actual = _compute_file_sha256(path)
+    return hmac.compare_digest(actual, expected)
+
+
+def _download_verified_checkpoint(
+    url: str,
+    dest_path: str,
+    expected_sha256: str,
+    timeout_s: float = 60.0,
+) -> bool:
+    """Download checkpoint atomically and verify SHA-256 before moving into place."""
+    if not url.lower().startswith("https://"):
+        logger.warning(f"Refusing to download OSNet checkpoint over non-HTTPS URL: {url}")
+        return False
+    expected = expected_sha256.strip().lower()
+    if not expected:
+        return False
+
+    tmp_path = f"{dest_path}.part"
+    try:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        req = urllib.request.Request(url, headers={"User-Agent": "Argus-ReID/1.0"})
+        hasher = hashlib.sha256()
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp, open(tmp_path, "wb") as out_f:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                hasher.update(chunk)
+
+        actual = hasher.hexdigest().lower()
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError(
+                f"SHA-256 mismatch (got {actual[:12]}..., expected {expected[:12]}...)"
+            )
+        os.replace(tmp_path, dest_path)
+        return True
+    except Exception as e:
+        logger.warning(f"Could not download verified OSNet weights from URL {url}: {e}")
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False
+
+
 def _load_pretrained_weights(model: nn.Module, model_key: str, require_pretrained: bool = False) -> dict:
-    """Loads state dict from local cache or URL and maps parameters into the model."""
-    import os
+    """Loads state dict from SHA-256-verified local cache or HTTPS URL."""
     models_dir = os.path.join(torch.hub.get_dir(), "checkpoints")
     os.makedirs(models_dir, exist_ok=True)
-    
+
     local_path = os.path.join(models_dir, f"{model_key}.pt")
+    expected_sha256: Optional[str] = OSNET_SHA256.get(model_key)
     state_dict = None
     source = "none"
-    
-    if os.path.exists(local_path):
-        try:
-            state_dict = torch.load(local_path, map_location="cpu", weights_only=True)
-            source = local_path
-        except Exception as e:
-            logger.warning(f"Failed loading local checkpoint {local_path}: {e}")
-            
-    if state_dict is None:
-        url = OSNET_URLS.get(model_key)
-        if url:
+
+    if not expected_sha256:
+        logger.warning(f"Refusing to load unpinned OSNet checkpoint '{model_key}' (no SHA-256 configured).")
+    else:
+        if os.path.isfile(local_path):
             try:
-                state_dict = load_state_dict_from_url(
-                    url, map_location="cpu", progress=False, weights_only=True
-                )
-                source = url
+                if _verify_checkpoint_sha256(local_path, expected_sha256):
+                    state_dict = torch.load(local_path, map_location="cpu", weights_only=True)
+                    source = local_path
+                else:
+                    logger.warning(f"SHA-256 mismatch for local OSNet checkpoint {local_path}; refusing to load.")
             except Exception as e:
-                logger.warning(f"Could not load OSNet weights from URL {url}: {e}")
+                logger.warning(f"Failed loading local checkpoint {local_path}: {e}")
+
+        if state_dict is None:
+            url = OSNET_URLS.get(model_key)
+            if url and _download_verified_checkpoint(url, local_path, expected_sha256):
+                try:
+                    if _verify_checkpoint_sha256(local_path, expected_sha256):
+                        state_dict = torch.load(local_path, map_location="cpu", weights_only=True)
+                        source = url
+                    else:
+                        logger.warning(f"SHA-256 mismatch after downloading OSNet checkpoint {local_path}; refusing to load.")
+                except Exception as e:
+                    logger.warning(f"Failed loading downloaded OSNet checkpoint from {url}: {e}")
 
     model_dict = model.state_dict()
     expected = len(model_dict)
