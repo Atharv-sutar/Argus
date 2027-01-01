@@ -9,7 +9,9 @@ UNUSED ROUTES (retained as operational/diagnostic REST APIs; no active web UI ca
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -17,6 +19,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -24,7 +27,9 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import zipfile
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -66,6 +71,17 @@ _CANONICAL_LOCAL_HOSTS = {
     "::1": "[::1]",
 }
 _ALLOWED_FORENSIC_VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".webm"}
+_ALLOWED_EVIDENCE_DOWNLOAD_EXTS = {".zip", ".mp4", ".avi", ".mkv", ".mov", ".webm", ".png", ".json"}
+_MAX_PNG_B64_BYTES = 8 * 1024 * 1024  # ~6 MB decoded PNG
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_AUTH_SESSION_COOKIE = "argus_session"
+_AUTH_SESSION_TTL_S = 8 * 3600
+_AUTH_RATE_WINDOW_S = 60.0
+_AUTH_MAX_FAILURES = 5
+_AUTH_PUBLIC_API_PATHS = {"/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+_AUTH_LOCK = threading.Lock()
+_AUTH_SESSIONS: Dict[str, float] = {}
+_AUTH_FAILURES: Dict[str, List[float]] = {}
 _METADATA_HOSTS = {
     "169.254.169.254",
     "169.254.170.2",
@@ -384,6 +400,9 @@ def probe_local_webcams(
 class MappingAPIHandler(BaseHTTPRequestHandler):
     """HTTP Request Handler for camera mapping UI static files and REST endpoints."""
 
+    server_version = "Argus"
+    sys_version = ""
+
     graph_file: Path = Path("configs/camera_graph.json")
     runtime_pipeline = None  # Optional MultiCameraPipeline reference
     graph_lock = threading.Lock()
@@ -392,6 +411,8 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
     default_identity_db_path: Optional[str] = None
     case_manager = None
     export_status = {}
+    auth_required: bool = True
+    access_token: Optional[str] = None
 
     def log_message(self, format: str, *args: Any) -> None:
         # Route standard HTTP access logs to debug file log
@@ -400,12 +421,86 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
     def _get_server_port(self) -> Optional[int]:
         return getattr(self.server, "server_port", None) if self.server is not None else None
 
+    def _get_expected_token(self) -> Optional[str]:
+        env_tok = os.environ.get("ARGUS_ADMIN_TOKEN")
+        if env_tok:
+            return env_tok
+        return self.access_token
+
+    def _extract_session_id(self) -> Optional[str]:
+        raw_cookie = self.headers.get("Cookie")
+        if not raw_cookie:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw_cookie)
+            morsel = jar.get(_AUTH_SESSION_COOKIE)
+            return morsel.value if morsel else None
+        except Exception:
+            return None
+
+    def _has_valid_session_cookie(self) -> bool:
+        sid = self._extract_session_id()
+        if not sid:
+            return False
+        now = time.time()
+        with _AUTH_LOCK:
+            # Prune expired sessions opportunistically
+            expired = [k for k, exp in _AUTH_SESSIONS.items() if exp <= now]
+            for k in expired:
+                _AUTH_SESSIONS.pop(k, None)
+            for stored_sid, exp in _AUTH_SESSIONS.items():
+                if hmac.compare_digest(sid, stored_sid) and exp > now:
+                    return True
+        return False
+
+    def _create_session(self) -> str:
+        sid = secrets.token_urlsafe(32)
+        with _AUTH_LOCK:
+            _AUTH_SESSIONS[sid] = time.time() + _AUTH_SESSION_TTL_S
+        return sid
+
+    def _revoke_session(self) -> None:
+        sid = self._extract_session_id()
+        if not sid:
+            return
+        with _AUTH_LOCK:
+            for stored_sid in list(_AUTH_SESSIONS.keys()):
+                if hmac.compare_digest(sid, stored_sid):
+                    _AUTH_SESSIONS.pop(stored_sid, None)
+
+    def _is_login_rate_limited(self, client_ip: str) -> bool:
+        now = time.time()
+        cutoff = now - _AUTH_RATE_WINDOW_S
+        with _AUTH_LOCK:
+            hits = [t for t in _AUTH_FAILURES.get(client_ip, []) if t > cutoff]
+            if hits:
+                _AUTH_FAILURES[client_ip] = hits
+            else:
+                _AUTH_FAILURES.pop(client_ip, None)
+            return len(hits) >= _AUTH_MAX_FAILURES
+
+    def _record_login_failure(self, client_ip: str) -> None:
+        now = time.time()
+        cutoff = now - _AUTH_RATE_WINDOW_S
+        with _AUTH_LOCK:
+            hits = [t for t in _AUTH_FAILURES.get(client_ip, []) if t > cutoff]
+            hits.append(now)
+            _AUTH_FAILURES[client_ip] = hits
+
+    def _clear_login_failures(self, client_ip: str) -> None:
+        with _AUTH_LOCK:
+            _AUTH_FAILURES.pop(client_ip, None)
+
     def _has_valid_bearer_token(self) -> bool:
-        expected_token = os.environ.get("ARGUS_ADMIN_TOKEN")
+        expected_token = self._get_expected_token()
         if not expected_token:
             return False
         auth_header = self.headers.get("Authorization") or ""
         return hmac.compare_digest(auth_header, f"Bearer {expected_token}")
+
+    def _is_authenticated_credential(self) -> bool:
+        return self._has_valid_bearer_token() or self._has_valid_session_cookie()
 
     def _is_valid_local_host_and_port(self, raw_host: str) -> bool:
         """Validate Host header against loopback hosts (blocks DNS rebinding)."""
@@ -478,47 +573,86 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             return None
         return self._parse_allowed_local_origin(origin, require_origin_only=True)
 
-    def _send_security_headers(self) -> None:
+    def _send_security_headers(self, no_store: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com data:; "
+            "img-src 'self' data: blob:; connect-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        )
+        if no_store:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, private")
+            self.send_header("Pragma", "no-cache")
 
     def _send_cors_headers(self, methods: str = "GET, POST, PUT, DELETE, OPTIONS") -> None:
         allowed_origin = self._get_allowed_cors_origin()
         if allowed_origin:
             self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", methods)
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
-    def _is_authorized(self, check_csrf: bool = False) -> bool:
-        """Enforce loopback/token authorization, Host validation, and browser CSRF checks."""
+    def _check_access(self, check_csrf: bool = False, is_api: bool = True, is_public_auth_endpoint: bool = False) -> Optional[HTTPStatus]:
+        """Return None if authorized, or HTTPStatus (403 for origin/CSRF/remote blocks, 401 for missing auth)."""
         token_valid = self._has_valid_bearer_token()
         is_local_client = self.client_address[0] in ("127.0.0.1", "::1", "localhost")
         if not is_local_client and not token_valid:
-            return False
+            return HTTPStatus.FORBIDDEN
 
         host_header = self.headers.get("Host")
         if not token_valid:
             if host_header is not None and not self._is_valid_local_host_and_port(host_header):
-                return False
+                return HTTPStatus.FORBIDDEN
             if host_header is None and self.request_version != "HTTP/1.0":
-                return False
+                return HTTPStatus.FORBIDDEN
 
         if check_csrf and not token_valid:
             sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
             if sec_fetch_site == "cross-site":
-                return False
+                return HTTPStatus.FORBIDDEN
             origin = self.headers.get("Origin")
             if origin is not None:
                 if not self._is_allowed_local_origin(origin, require_origin_only=True):
-                    return False
+                    return HTTPStatus.FORBIDDEN
             else:
                 referer = self.headers.get("Referer")
                 if referer is not None and not self._is_allowed_local_origin(referer, require_origin_only=False):
-                    return False
+                    return HTTPStatus.FORBIDDEN
 
-        return True
+        if is_api and not is_public_auth_endpoint and self.auth_required and self._get_expected_token():
+            if not self._is_authenticated_credential():
+                return HTTPStatus.UNAUTHORIZED
+
+        return None
+
+    def _is_authorized(self, check_csrf: bool = False, is_api: bool = True, is_public_auth_endpoint: bool = False) -> bool:
+        """Enforce loopback/token authorization, Host validation, browser CSRF checks, and session auth."""
+        return self._check_access(
+            check_csrf=check_csrf,
+            is_api=is_api,
+            is_public_auth_endpoint=is_public_auth_endpoint,
+        ) is None
+
+    def _reject_access(self, status: HTTPStatus, message: str = "Unauthorized") -> None:
+        if status == HTTPStatus.UNAUTHORIZED:
+            body = json.dumps({"success": False, "error": "Authentication required", "auth_required": True}).encode("utf-8")
+            self.send_response(HTTPStatus.UNAUTHORIZED)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("WWW-Authenticate", 'Bearer realm="Argus"')
+            self._send_security_headers(no_store=True)
+            self._send_cors_headers("GET, POST, PUT, DELETE, OPTIONS")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_error(status, message)
 
     def _read_json_body(self) -> Optional[Dict[str, Any]]:
         """Safely read and parse a bounded JSON object body. Sends error and returns None on failure."""
@@ -654,15 +788,36 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             }
         return None
 
-    def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+    def _send_json(self, data: Any, status: int = HTTPStatus.OK, extra_headers: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self._send_security_headers()
+        self._send_security_headers(no_store=True)
         self._send_cors_headers("GET, POST, PUT, DELETE, OPTIONS")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if not _contains_control_or_crlf(k) and not _contains_control_or_crlf(v):
+                    self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _decode_png_b64(self, raw_b64: Optional[str]) -> Optional[bytes]:
+        """Validate and decode an optional base64 PNG data URL or raw base64 string."""
+        if not raw_b64 or not isinstance(raw_b64, str):
+            return None
+        cleaned = raw_b64.strip()
+        if cleaned.startswith("data:image/png;base64,"):
+            cleaned = cleaned.split(",", 1)[1].strip()
+        if len(cleaned) > _MAX_PNG_B64_BYTES:
+            raise ValueError("PNG payload exceeds maximum allowed size")
+        try:
+            raw = base64.b64decode(cleaned, validate=True)
+        except Exception as e:
+            raise ValueError(f"Invalid PNG base64 encoding: {e}")
+        if not raw.startswith(_PNG_MAGIC):
+            raise ValueError("Provided image payload is not a valid PNG")
+        return raw
 
     def _find_static_asset_by_rel(self, norm_rel: str) -> Optional[Path]:
         """Locate an existing non-symlink file inside STATIC_DIR matching normalized relative path."""
@@ -733,23 +888,39 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
         self._send_static_asset(f"/{rel}")
 
     def do_OPTIONS(self) -> None:
-        if not self._is_authorized(check_csrf=False):
-            self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized")
+        parsed_url = urllib.parse.urlparse(self.path)
+        is_api = parsed_url.path.startswith("/api/")
+        is_public = parsed_url.path in _AUTH_PUBLIC_API_PATHS
+        denial = self._check_access(check_csrf=False, is_api=False if is_public else is_api, is_public_auth_endpoint=True)
+        if denial is not None:
+            self._reject_access(denial, "Unauthorized")
             return
         self.send_response(HTTPStatus.NO_CONTENT)
-        self._send_security_headers()
+        self._send_security_headers(no_store=True)
         self._send_cors_headers("GET, POST, PUT, DELETE, OPTIONS")
         self.end_headers()
 
     def do_GET(self) -> None:
-        if not self._is_authorized(check_csrf=False):
-            logger.warning(f"[SECURITY] Unauthorized GET request to {self.path} from {self.address_string()}")
-            self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized")
+        parsed_url = urllib.parse.urlparse(self.path)
+        path = parsed_url.path
+        is_api = path.startswith("/api/")
+        is_public_auth = path in _AUTH_PUBLIC_API_PATHS
+        denial = self._check_access(check_csrf=False, is_api=is_api, is_public_auth_endpoint=is_public_auth)
+        if denial is not None:
+            logger.warning(f"[SECURITY] Unauthorized GET request to {self.path} from {self.address_string()} ({denial})")
+            self._reject_access(denial, "Unauthorized")
             return
         try:
-            parsed_url = urllib.parse.urlparse(self.path)
-            path = parsed_url.path
             query = urllib.parse.parse_qs(parsed_url.query)
+
+            # --- Authentication Status ---
+            if path == "/api/auth/status":
+                auth_needed = bool(self.auth_required and self._get_expected_token())
+                self._send_json({
+                    "authenticated": (not auth_needed) or self._is_authenticated_credential(),
+                    "auth_required": auth_needed,
+                })
+                return
 
             # --- REST Endpoints ---
             if path == "/api/cameras/discover":
@@ -973,6 +1144,78 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                     else:
                         self.send_error(HTTPStatus.NOT_FOUND, f"No frame available for camera '{cam_id}'")
                     return
+
+            elif path == "/api/graph/export":
+                map_name = query.get("name", ["Argus Topology Map"])[0]
+                map_desc = query.get("description", [""])[0]
+                graph_obj = None
+                if self.graph_file.is_file():
+                    with self.graph_lock:
+                        g = CameraGraph.load(self.graph_file)
+                        if g.node_count() > 0:
+                            graph_obj = g
+                if graph_obj is None and self.runtime_pipeline is not None and getattr(self.runtime_pipeline, "graph", None):
+                    graph_obj = self.runtime_pipeline.graph
+                if graph_obj is None:
+                    graph_obj = CameraGraph()
+                pkg = graph_obj.to_standard_package(name=map_name, description=map_desc)
+                body = json.dumps(pkg, indent=2).encode("utf-8")
+                dl_name = _sanitize_header_filename(f"{re.sub(r'[^A-Za-z0-9._-]+', '_', map_name).strip('_') or 'argus_topology'}.topology.json", "argus_topology.json")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                self._send_security_headers(no_store=True)
+                self._send_cors_headers("GET, OPTIONS")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            elif path == "/api/evidence/download":
+                req_name = query.get("file", [""])[0]
+                if not req_name or _contains_control_or_crlf(req_name):
+                    self.send_error(HTTPStatus.BAD_REQUEST, "Missing or invalid 'file' parameter")
+                    return
+                if os.path.basename(req_name) != req_name or "/" in req_name or "\\" in req_name or ".." in req_name:
+                    self.send_error(HTTPStatus.FORBIDDEN, "Access denied")
+                    return
+                _, ext = os.path.splitext(req_name)
+                if ext.lower() not in _ALLOWED_EVIDENCE_DOWNLOAD_EXTS:
+                    self.send_error(HTTPStatus.FORBIDDEN, "Unsupported file type")
+                    return
+                safe_file: Optional[Path] = None
+                for root in self._get_allowed_forensic_roots():
+                    root_real = Path(os.path.realpath(str(root)))
+                    cand = Path(os.path.realpath(str(root_real / req_name)))
+                    if cand.parent == root_real and cand.is_relative_to(root_real) and cand.is_file():
+                        safe_file = cand
+                        break
+                if safe_file is None:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Evidence file not found")
+                    return
+                mime_map = {
+                    ".zip": "application/zip",
+                    ".mp4": "video/mp4",
+                    ".avi": "video/x-msvideo",
+                    ".mkv": "video/x-matroska",
+                    ".png": "image/png",
+                    ".json": "application/json; charset=utf-8",
+                }
+                file_size = safe_file.stat().st_size
+                dl_name = _sanitize_header_filename(safe_file.name, "evidence_bundle.zip")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime_map.get(safe_file.suffix.lower(), "application/octet-stream"))
+                self.send_header("Content-Length", str(file_size))
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                self._send_security_headers(no_store=True)
+                self.end_headers()
+                with open(safe_file, "rb") as f:
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                return
 
             elif path == "/api/graph":
                 logger.info(f"[TOPOLOGY] [GET /api/graph] Reading topology from '{self.graph_file.resolve()}' (exists={self.graph_file.is_file()})")
@@ -1399,8 +1642,9 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
 
 
     def do_PUT(self) -> None:
-        if not self._is_authorized(check_csrf=True):
-            self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized")
+        denial = self._check_access(check_csrf=True, is_api=True)
+        if denial is not None:
+            self._reject_access(denial, "Unauthorized")
             return
         try:
             parsed_url = urllib.parse.urlparse(self.path)
@@ -1423,8 +1667,9 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             self._send_json({"success": False, "error": "Internal server error"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_DELETE(self) -> None:
-        if not self._is_authorized(check_csrf=True):
-            self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized")
+        denial = self._check_access(check_csrf=True, is_api=True)
+        if denial is not None:
+            self._reject_access(denial, "Unauthorized")
             return
         try:
             parsed_url = urllib.parse.urlparse(self.path)
@@ -1463,18 +1708,57 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             self.audit_logger.log(event_type=event_type, detail={"message": details, "user_id": "operator"})
 
     def do_POST(self) -> None:
-        if not self._is_authorized(check_csrf=True):
-            logger.warning(f"[SECURITY] Unauthorized POST request to {self.path} from {self.address_string()}")
-            self.send_error(HTTPStatus.FORBIDDEN, "Unauthorized administrative access")
-            return
-
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
+        is_public_auth = path in _AUTH_PUBLIC_API_PATHS
+        denial = self._check_access(check_csrf=True, is_api=True, is_public_auth_endpoint=is_public_auth)
+        if denial is not None:
+            logger.warning(f"[SECURITY] Unauthorized POST request to {self.path} from {self.address_string()} ({denial})")
+            self._reject_access(denial, "Unauthorized administrative access")
+            return
 
         payload = self._read_json_body()
         if payload is None:
             return
         content_length = int(self.headers.get("Content-Length", 0) or 0)
+
+        # --- Authentication Endpoints ---
+        if path == "/api/auth/login":
+            client_ip = self.client_address[0]
+            if self._is_login_rate_limited(client_ip):
+                self._audit(AuditEventType.SYSTEM_ERROR if hasattr(AuditEventType, "SYSTEM_ERROR") else AuditEventType.INVESTIGATION_START, f"Rate-limited login attempts from {client_ip}")
+                self._send_json(
+                    {"success": False, "error": "Too many failed attempts. Please wait 60 seconds."},
+                    status=HTTPStatus.TOO_MANY_REQUESTS,
+                    extra_headers={"Retry-After": str(int(_AUTH_RATE_WINDOW_S))},
+                )
+                return
+
+            expected = self._get_expected_token()
+            if not self.auth_required or not expected:
+                sid = self._create_session()
+                cookie = f"{_AUTH_SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={_AUTH_SESSION_TTL_S}"
+                self._send_json({"success": True, "authenticated": True}, extra_headers={"Set-Cookie": cookie})
+                return
+
+            provided = str(payload.get("token", "") or "")
+            if provided and hmac.compare_digest(provided, expected):
+                self._clear_login_failures(client_ip)
+                sid = self._create_session()
+                cookie = f"{_AUTH_SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={_AUTH_SESSION_TTL_S}"
+                logger.info(f"[SECURITY] Operator authenticated successfully from {client_ip}")
+                self._send_json({"success": True, "authenticated": True}, extra_headers={"Set-Cookie": cookie})
+            else:
+                self._record_login_failure(client_ip)
+                logger.warning(f"[SECURITY] Failed operator login attempt from {client_ip}")
+                self._send_json({"success": False, "error": "Invalid operator access key"}, status=HTTPStatus.UNAUTHORIZED)
+            return
+
+        elif path == "/api/auth/logout":
+            self._revoke_session()
+            clear_cookie = f"{_AUTH_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            self._send_json({"success": True, "authenticated": False}, extra_headers={"Set-Cookie": clear_cookie})
+            return
 
         if path == "/api/settings/reid":
             model_name = payload.get("model_name")
@@ -1606,7 +1890,7 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
         elif path == "/api/graph/validate":
             logger.info(f"[TOPOLOGY] [POST /api/graph/validate] Validating graph from {self.address_string()}...")
             try:
-                graph = CameraGraph.from_dict(payload)
+                graph, _ = CameraGraph.from_standard_package(payload, auto_link=False)
                 errors = graph.validate()
                 errors.extend(self._validate_graph_sources(graph))
                 logger.info(f"[TOPOLOGY] Validation result: valid={len(errors) == 0}, errors={errors}")
@@ -1614,6 +1898,245 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 logger.warning(f"[TOPOLOGY] Exception during validation: {e}")
                 self._send_json({"valid": False, "errors": [str(e)]})
+            return
+
+        elif path == "/api/graph/import":
+            logger.info(f"[TOPOLOGY] [POST /api/graph/import] Standardized map import requested from {self.address_string()}")
+            try:
+                pkg = payload.get("package") if isinstance(payload.get("package"), dict) else payload
+                mode = str(payload.get("mode", "replace")).lower().strip()
+                if mode not in ("replace", "merge"):
+                    self._send_json({"success": False, "error": "mode must be 'replace' or 'merge'"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                auto_link = bool(payload.get("auto_link", True))
+                rules = payload.get("rules") if isinstance(payload.get("rules"), dict) else None
+
+                imported_graph, auto_linked = CameraGraph.from_standard_package(pkg, auto_link=auto_link, rules=rules)
+                if mode == "merge":
+                    with self.graph_lock:
+                        base_graph = CameraGraph.load(self.graph_file) if self.graph_file.is_file() else CameraGraph()
+                    if base_graph.node_count() == 0 and self.runtime_pipeline is not None and getattr(self.runtime_pipeline, "graph", None):
+                        base_graph = CameraGraph.from_dict(self.runtime_pipeline.graph.to_dict())
+                    added_n, updated_n, added_e = base_graph.merge_from(imported_graph, auto_link=auto_link, rules=rules)
+                    final_graph = base_graph
+                    auto_linked = added_e
+                else:
+                    final_graph = imported_graph
+                    added_n = final_graph.node_count()
+                    updated_n = 0
+
+                errors = final_graph.validate()
+                errors.extend(self._validate_graph_sources(final_graph))
+                if errors:
+                    self._send_json({"success": False, "errors": errors, "error": "; ".join(errors)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                with self.graph_lock:
+                    final_graph.save(self.graph_file)
+                if self.runtime_pipeline is not None:
+                    self.runtime_pipeline.update_graph(final_graph)
+
+                self._send_json({
+                    "success": True,
+                    "mode": mode,
+                    "cameras_added": added_n,
+                    "cameras_updated": updated_n,
+                    "edges_auto_linked": auto_linked,
+                    "graph": final_graph.to_standard_package(),
+                })
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.BAD_REQUEST)
+            except Exception as e:
+                logger.exception(f"[TOPOLOGY] Exception during graph import: {e}")
+                self._send_json({"success": False, "error": "Failed to import topology map"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        elif path == "/api/graph/auto_link":
+            logger.info(f"[TOPOLOGY] [POST /api/graph/auto_link] Auto-linking topology requested from {self.address_string()}")
+            try:
+                rules = payload.get("rules") if isinstance(payload.get("rules"), dict) else None
+                with self.graph_lock:
+                    if self.graph_file.is_file():
+                        graph = CameraGraph.load(self.graph_file)
+                    elif self.runtime_pipeline is not None and getattr(self.runtime_pipeline, "graph", None):
+                        graph = CameraGraph.from_dict(self.runtime_pipeline.graph.to_dict())
+                    else:
+                        graph = CameraGraph()
+                    added_edges = graph.auto_link_cameras(rules=rules)
+                    errors = graph.validate()
+                    if errors:
+                        self._send_json({"success": False, "errors": errors}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    graph.save(self.graph_file)
+                if self.runtime_pipeline is not None:
+                    self.runtime_pipeline.update_graph(graph)
+                self._send_json({
+                    "success": True,
+                    "edges_added": added_edges,
+                    "graph": graph.to_standard_package(),
+                })
+            except Exception as e:
+                logger.exception(f"[TOPOLOGY] Exception during auto-link: {e}")
+                self._send_json({"success": False, "error": "Failed to auto-link cameras"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        elif path == "/api/evidence/export":
+            include_video = bool(payload.get("include_video", False))
+            include_target_path = bool(payload.get("include_target_path", False))
+            include_topology_map = bool(payload.get("include_topology_map", False))
+            include_gallery_audit = bool(payload.get("include_gallery_audit", False))
+
+            if not any((include_video, include_target_path, include_topology_map, include_gallery_audit)):
+                self._send_json({"success": False, "error": "Select at least one evidence item to export."}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            try:
+                target_path_png = self._decode_png_b64(payload.get("target_path_png_b64")) if include_target_path else None
+                topology_map_png = self._decode_png_b64(payload.get("topology_map_png_b64")) if include_topology_map else None
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            export_roots = self._get_allowed_forensic_roots()
+            out_dir = export_roots[0]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            uid = uuid.uuid4().hex[:6]
+            warnings: List[str] = []
+            included_items: List[str] = []
+            bundle_files: List[tuple[str, bytes]] = []
+
+            # 1. Topology Map (standardized argus.topology JSON + rendered PNG)
+            if include_topology_map:
+                graph_obj = None
+                if self.runtime_pipeline is not None and getattr(self.runtime_pipeline, "graph", None):
+                    graph_obj = self.runtime_pipeline.graph
+                elif self.graph_file.is_file():
+                    with self.graph_lock:
+                        graph_obj = CameraGraph.load(self.graph_file)
+                if graph_obj is None:
+                    graph_obj = CameraGraph()
+                pkg = graph_obj.to_standard_package(name="Evidence Topology Snapshot")
+                bundle_files.append(("topology_map.topology.json", json.dumps(pkg, indent=2).encode("utf-8")))
+                if topology_map_png is not None:
+                    bundle_files.append(("topology_map.png", topology_map_png))
+                included_items.append("topology_map")
+
+            # 2. Target Path (transit history JSON + rendered flowchart PNG)
+            if include_target_path:
+                trail_data: List[Any] = []
+                if self.runtime_pipeline is not None:
+                    raw_trail = getattr(self.runtime_pipeline, "_transit_history", None)
+                    if raw_trail is not None:
+                        trail_data = list(raw_trail)
+                trail_payload = {
+                    "exported_at": datetime.now(timezone.utc).isoformat(),
+                    "active_camera_id": getattr(self.runtime_pipeline, "active_camera_id", None) if self.runtime_pipeline else None,
+                    "transit_history": trail_data,
+                }
+                bundle_files.append(("target_path.json", json.dumps(trail_payload, indent=2, default=str).encode("utf-8")))
+                if target_path_png is not None:
+                    bundle_files.append(("target_path.png", target_path_png))
+                included_items.append("target_path")
+
+            # 3. Gallery & Audit Log
+            if include_gallery_audit:
+                if hasattr(self, "audit_logger") and self.audit_logger is not None:
+                    ok_chain, chain_err = self.audit_logger.verify_chain()
+                    tmp_audit = out_dir / f".tmp_audit_{uid}.json"
+                    try:
+                        self.audit_logger.export_as_json(str(tmp_audit))
+                        bundle_files.append(("audit_log.json", tmp_audit.read_bytes()))
+                        bundle_files.append((
+                            "audit_chain_verification.txt",
+                            f"Audit chain valid: {ok_chain}\nError: {chain_err or 'None'}\nVerified at: {datetime.now(timezone.utc).isoformat()}\n".encode("utf-8"),
+                        ))
+                    finally:
+                        if tmp_audit.exists():
+                            tmp_audit.unlink()
+                if self.runtime_pipeline is not None and getattr(self.runtime_pipeline, "gallery", None):
+                    gallery = self.runtime_pipeline.gallery
+                    thumbs = gallery.get_thumbnails(max_count=getattr(gallery, "max_size", 100))
+                    gallery_meta = []
+                    for idx, t in enumerate(thumbs):
+                        entry_copy = {k: v for k, v in t.items() if k != "image_b64"}
+                        b64 = t.get("image_b64")
+                        if isinstance(b64, str) and b64:
+                            try:
+                                img_bytes = base64.b64decode(b64)
+                                crop_name = f"gallery/crop_{idx:03d}_{_sanitize_header_filename(str(t.get('camera_id', 'cam')))}.jpg"
+                                bundle_files.append((crop_name, img_bytes))
+                                entry_copy["file"] = crop_name
+                            except Exception:
+                                pass
+                        gallery_meta.append(entry_copy)
+                    bundle_files.append(("gallery_manifest.json", json.dumps(gallery_meta, indent=2, default=str).encode("utf-8")))
+                included_items.append("gallery_audit")
+
+            # 4. Forensic Video Clip
+            if include_video:
+                video_added = False
+                if self.runtime_pipeline is not None and hasattr(self.runtime_pipeline, "forensic_recorder"):
+                    if self.runtime_pipeline.forensic_recorder.is_recording:
+                        clip_path_str = self.runtime_pipeline.export_forensic_clip()
+                        if clip_path_str and Path(clip_path_str).is_file():
+                            clip_path = Path(clip_path_str)
+                            bundle_files.append((f"video/{_sanitize_header_filename(clip_path.name, 'evidence.mp4')}", clip_path.read_bytes()))
+                            video_added = True
+                if not video_added:
+                    warnings.append("No active forensic video clip was recorded; video item was skipped.")
+                else:
+                    included_items.append("video")
+
+            if not bundle_files:
+                self._send_json({
+                    "success": False,
+                    "error": warnings[0] if warnings else "No evidence artifacts available to export.",
+                    "warnings": warnings,
+                }, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            # Add SHA-256 chain-of-custody manifest
+            manifest_files = []
+            for arcname, content in bundle_files:
+                manifest_files.append({
+                    "path": arcname,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                    "size_bytes": len(content),
+                })
+            manifest = {
+                "package_version": 2,
+                "format": "argus.evidence",
+                "exported_at": datetime.now(timezone.utc).isoformat(),
+                "included_components": {
+                    "video": include_video,
+                    "target_path": include_target_path,
+                    "topology_map": include_topology_map,
+                    "gallery_audit": include_gallery_audit,
+                },
+                "warnings": warnings,
+                "files": manifest_files,
+            }
+            bundle_files.append(("manifest.json", json.dumps(manifest, indent=2).encode("utf-8")))
+
+            zip_name = _sanitize_header_filename(f"ARGUS_EVIDENCE_{stamp}_{uid}.zip", "ARGUS_EVIDENCE.zip")
+            zip_path = (out_dir / zip_name).resolve()
+            if zip_path.parent != out_dir.resolve() or not zip_path.is_relative_to(out_dir.resolve()):
+                self._send_json({"success": False, "error": "Invalid export path"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for arcname, content in bundle_files:
+                    zf.writestr(arcname, content)
+
+            self._send_json({
+                "success": True,
+                "filename": zip_name,
+                "download_url": f"/api/evidence/download?file={urllib.parse.quote(zip_name)}",
+                "included_items": included_items,
+                "file_count": len(bundle_files),
+                "warnings": warnings,
+            })
             return
 
         elif path == "/api/settings":
@@ -1865,6 +2388,24 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                 return
             if self.case_manager:
                 cm = self.case_manager
+                include_video = bool(payload.get("include_video", True))
+                include_target_path = bool(payload.get("include_target_path", True))
+                include_topology_map = bool(payload.get("include_topology_map", True))
+                include_gallery_audit = bool(payload.get("include_gallery_audit", True))
+                if not any((include_video, include_target_path, include_topology_map, include_gallery_audit)):
+                    self._send_json({"success": False, "error": "Select at least one evidence item to export."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                extra_files: Dict[str, bytes] = {}
+                try:
+                    tp_png = self._decode_png_b64(payload.get("target_path_png_b64")) if include_target_path else None
+                    tm_png = self._decode_png_b64(payload.get("topology_map_png_b64")) if include_topology_map else None
+                    if tp_png is not None:
+                        extra_files["target_path.png"] = tp_png
+                    if tm_png is not None:
+                        extra_files["topology_map.png"] = tm_png
+                except ValueError as e:
+                    self._send_json({"success": False, "error": str(e)}, status=HTTPStatus.BAD_REQUEST)
+                    return
                 try:
                     case = cm.open_case(case_id)  # just to get the metadata
                     self.export_status[case_id] = {"status": "running"}
@@ -1908,9 +2449,16 @@ class MappingAPIHandler(BaseHTTPRequestHandler):
                                 reporter = RouteReporter(output_path=str(case_dir / "report.txt"))
                                 reporter.generate_report(events)
                             
-                            # 4. Export
+                            # 4. Export (selective checkboxes supported)
                             exporter = EvidenceExporter(cm.cases_dir, "exports")
-                            zip_path = exporter.export(case)
+                            zip_path = exporter.export(
+                                case,
+                                include_video=include_video,
+                                include_target_path=include_target_path,
+                                include_topology_map=include_topology_map,
+                                include_gallery_audit=include_gallery_audit,
+                                extra_files=extra_files or None,
+                            )
                             self.export_status[case_id] = {"status": "completed", "zip_path": zip_path}
                         except Exception as e:
                             logger.error(f"Export failed: {e}")
@@ -2552,8 +3100,10 @@ def run_ui_server(
     graph_file: str = "configs/camera_graph.json",
     pipeline=None,
     block: bool = True,
+    require_auth: bool = True,
+    access_token: Optional[str] = None,
 ) -> ArgusHTTPServer:
-    """Starts the Camera Mapping UI server."""
+    """Starts the Camera Mapping UI server with fail-closed session/token authentication."""
     MappingAPIHandler.graph_file = Path(graph_file)
     MappingAPIHandler.runtime_pipeline = pipeline
     MappingAPIHandler.annotation_store = AnnotationStore()
@@ -2563,14 +3113,31 @@ def run_ui_server(
         or getattr(getattr(getattr(pipeline, "config", None), "storage", None), "db_path", None)
     )
     MappingAPIHandler.case_manager = CaseManager("cases")
-    
+
+    # Configure operator authentication token (env ARGUS_ADMIN_TOKEN or freshly generated 256-bit key)
+    resolved_token = access_token or os.environ.get("ARGUS_ADMIN_TOKEN") or (secrets.token_urlsafe(32) if require_auth else None)
+    MappingAPIHandler.auth_required = bool(require_auth)
+    MappingAPIHandler.access_token = resolved_token
+
+    # Reset transient sessions from any previous server instance
+    with _AUTH_LOCK:
+        _AUTH_SESSIONS.clear()
+        _AUTH_FAILURES.clear()
+
     # Initialize global audit logger
     audit_db = Path("cases") / "audit.db"
     audit_db.parent.mkdir(parents=True, exist_ok=True)
     MappingAPIHandler.audit_logger = AuditLogger(audit_db)
 
     server = ArgusHTTPServer(("127.0.0.1", port), MappingAPIHandler)
+    server.argus_access_token = resolved_token  # type: ignore[attr-defined]
     logger.info(f"Camera Mapping UI server running at http://127.0.0.1:{port}")
+    if require_auth and resolved_token and "PYTEST_CURRENT_TEST" not in os.environ:
+        print("=" * 68)
+        print(" [ARGUS SECURITY] Operator Access Key (required to unlock UI/API):")
+        print(f"   {resolved_token}")
+        print("   Tip: Auto-launched browser signs in automatically via #token.")
+        print("=" * 68)
 
     if block:
         try:

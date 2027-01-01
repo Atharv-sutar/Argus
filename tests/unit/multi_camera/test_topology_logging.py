@@ -88,8 +88,11 @@ def test_topology_save_and_live_matrix_logging(tmp_path):
     time.sleep(0.2)
 
     try:
+        auth_hdr = {"Authorization": f"Bearer {server.argus_access_token}"}
+
         # 1. GET /api/cameras/live
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/cameras/live", timeout=3.0) as resp:
+        live_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/cameras/live", headers=auth_hdr)
+        with urllib.request.urlopen(live_req, timeout=3.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             assert "cameras" in data
             assert len(data["cameras"]) == 1
@@ -132,7 +135,7 @@ def test_topology_save_and_live_matrix_logging(tmp_path):
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/graph",
             data=json.dumps(new_graph_data).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth_hdr},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=3.0) as resp:
@@ -143,7 +146,8 @@ def test_topology_save_and_live_matrix_logging(tmp_path):
         assert graph_file.is_file()
 
         # 3. GET /api/graph (Load topology)
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph", timeout=3.0) as resp:
+        get_graph_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/graph", headers=auth_hdr)
+        with urllib.request.urlopen(get_graph_req, timeout=3.0) as resp:
             graph_data = json.loads(resp.read().decode("utf-8"))
             assert len(graph_data["cameras"]) == 2
             assert len(graph_data["edges"]) == 1
@@ -208,8 +212,10 @@ def test_case_open_and_close_restores_default_db_paths(tmp_path, monkeypatch):
         default_anno_db = MappingAPIHandler.annotation_store.db_path
         MappingAPIHandler.case_manager.create_case(case_id="case_001", mode="live")
 
+        auth_hdr = {"Authorization": f"Bearer {server.argus_access_token}"}
+
         # Open case -> switches annotation & identity DBs
-        open_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/cases/case_001/open", data=b"{}", method="POST")
+        open_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/cases/case_001/open", data=b"{}", headers=auth_hdr, method="POST")
         with urllib.request.urlopen(open_req, timeout=3.0) as resp:
             assert json.loads(resp.read().decode("utf-8"))["success"] is True
 
@@ -217,7 +223,7 @@ def test_case_open_and_close_restores_default_db_paths(tmp_path, monkeypatch):
         assert "case_001" in stub_im.db_path
 
         # Close case -> restores original DB paths
-        close_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/cases/case_001/close", data=b"{}", method="POST")
+        close_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/cases/case_001/close", data=b"{}", headers=auth_hdr, method="POST")
         with urllib.request.urlopen(close_req, timeout=3.0) as resp:
             assert json.loads(resp.read().decode("utf-8"))["success"] is True
 
@@ -291,10 +297,12 @@ def test_switch_source_recorded_to_live_clears_playback_and_streams(tmp_path, mo
         # Before switch: ended/paused PlaybackController pauses step()
         assert pipe.step() == {}
 
+        auth_hdr = {"Authorization": f"Bearer {server.argus_access_token}"}
+
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/system/switch_source",
             data=json.dumps({"mode": "live"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth_hdr},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -318,7 +326,7 @@ def test_switch_source_recorded_to_live_clears_playback_and_streams(tmp_path, mo
                     {"source": 1, "name": "Cam 1", "width": 1280, "height": 720, "fps": 30},
                 ]
             }).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth_hdr},
             method="POST",
         )
         with urllib.request.urlopen(apply_req, timeout=5.0) as resp:

@@ -64,6 +64,7 @@ cases/CASE_*/
 cases/**/audit.db
 test_annotations.sqlite
 test_cases_export/
+exports/
 test_exports/
 diagnostics/epfl_crops/
 

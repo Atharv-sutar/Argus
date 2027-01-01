@@ -673,6 +673,104 @@ const API = {
             console.error('updateSettings error:', e);
             return { success: false, error: e.message };
         }
-    }
+    },
+
+    // --- Authentication API ---
+    async getAuthStatus() {
+      const res = await fetch(`${this.baseUrl}/api/auth/status`, { credentials: 'same-origin' });
+      if (!res.ok) return { authenticated: false, auth_required: true };
+      return await res.json();
+    },
+
+    async login(token) {
+      const res = await fetch(`${this.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Login failed (${res.status})`);
+      return data;
+    },
+
+    async logout() {
+      const res = await fetch(`${this.baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      return await res.json().catch(() => ({ success: true }));
+    },
+
+    // --- Standardized Topology Import / Export / Auto-Link ---
+    getGraphExportUrl(name = 'Argus Topology Map') {
+      return `${this.baseUrl}/api/graph/export?name=${encodeURIComponent(name)}`;
+    },
+
+    async importGraphStandard(pkg, mode = 'replace', autoLink = true, rules = null) {
+      const res = await fetch(`${this.baseUrl}/api/graph/import`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ package: pkg, mode, auto_link: autoLink, rules }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || (data.errors ? data.errors.join(', ') : `Import failed (${res.status})`));
+      return data;
+    },
+
+    async autoLinkGraph(rules = null) {
+      const res = await fetch(`${this.baseUrl}/api/graph/auto_link`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rules }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Auto-link failed (${res.status})`);
+      return data;
+    },
+
+    // --- Selective Evidence Export ---
+    async exportEvidenceSelective(options) {
+      const res = await fetch(`${this.baseUrl}/api/evidence/export`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(options),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Evidence export failed (${res.status})`);
+      return data;
+    },
+
+    async startCaseExportSelective(caseId, options) {
+      const res = await fetch(`${this.baseUrl}/api/cases/${encodeURIComponent(caseId)}/export`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(options),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Case export failed (${res.status})`);
+      return data;
+    },
 
 };
+
+// Notify UI immediately if any authenticated API call returns 401
+(function installAuthInterceptor() {
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function (...args) {
+    const res = await origFetch(...args);
+    try {
+      const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+      if (res.status === 401 && reqUrl.includes('/api/') && !reqUrl.includes('/api/auth/')) {
+        window.dispatchEvent(new CustomEvent('argus:unauthorized'));
+      }
+    } catch (_) {}
+    return res;
+  };
+})();

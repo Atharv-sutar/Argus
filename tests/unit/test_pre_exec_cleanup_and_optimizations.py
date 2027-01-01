@@ -456,12 +456,16 @@ def test_ui_server_restart_avoids_duplicate_teardown_and_seek_uses_seek_playback
             self.output.write(data)
             return len(data)
 
+    saved_auth = (MappingAPIHandler.auth_required, MappingAPIHandler.access_token)
     MappingAPIHandler.graph_file = graph_file
     MappingAPIHandler.runtime_pipeline = DummyPipeline()
+    MappingAPIHandler.auth_required = True
+    MappingAPIHandler.access_token = "pre-exec-test-token"
     try:
         req_restart = (
             b"POST /api/cameras/restart HTTP/1.1\r\n"
             b"Host: 127.0.0.1\r\n"
+            b"Authorization: Bearer pre-exec-test-token\r\n"
             b"Content-Type: application/json\r\n"
             b"Content-Length: 2\r\n\r\n{}"
         )
@@ -475,6 +479,7 @@ def test_ui_server_restart_avoids_duplicate_teardown_and_seek_uses_seek_playback
         req_seek = (
             b"POST /api/playback/seek HTTP/1.1\r\n"
             b"Host: 127.0.0.1\r\n"
+            b"Authorization: Bearer pre-exec-test-token\r\n"
             b"Content-Type: application/json\r\n"
             b"Content-Length: " + str(len(seek_payload)).encode("ascii") + b"\r\n\r\n" + seek_payload
         )
@@ -484,4 +489,5 @@ def test_ui_server_restart_avoids_duplicate_teardown_and_seek_uses_seek_playback
         assert calls["seek_playback"] == [5000.0]
     finally:
         MappingAPIHandler.runtime_pipeline = None
+        MappingAPIHandler.auth_required, MappingAPIHandler.access_token = saved_auth
 

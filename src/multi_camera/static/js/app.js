@@ -27,11 +27,17 @@ class SurveillanceApp {
     this.cameraManager = new CameraManager(this);
     this.graphCanvas = null;
 
+    this._authenticated = false;
+    this._started = false;
+    this._pendingEvidenceCaseId = null;
+
     this.initElements();
     this.initTheme();
+    this.initAuth();
     this.initEvents();
-    this.loadLiveMatrix();
-    this.startPolling();
+    this.initTopologyExchange();
+    this.initEvidenceExportModal();
+    this.bootstrapSession();
 
     const cleanupOnExit = () => {
       this.closeMatrixStreams();
@@ -39,6 +45,361 @@ class SurveillanceApp {
     };
     window.addEventListener('beforeunload', cleanupOnExit);
     window.addEventListener('pagehide', cleanupOnExit);
+  }
+
+  initAuth() {
+    this.authOverlay = document.getElementById('auth-overlay');
+    this.authForm = document.getElementById('form-auth-login');
+    this.authTokenInput = document.getElementById('auth-token-input');
+    this.authErrorMsg = document.getElementById('auth-error-msg');
+    this.btnAuthLogout = document.getElementById('btn-auth-logout');
+
+    const showLock = (msg = '') => {
+      this._authenticated = false;
+      this.stopPolling();
+      this.closeMatrixStreams();
+      if (this.authErrorMsg) {
+        if (msg) {
+          this.authErrorMsg.textContent = msg;
+          this.authErrorMsg.style.display = 'block';
+        } else {
+          this.authErrorMsg.textContent = '';
+          this.authErrorMsg.style.display = 'none';
+        }
+      }
+      if (this.authOverlay) this.authOverlay.style.display = 'flex';
+      if (this.authTokenInput) this.authTokenInput.focus();
+    };
+
+    this._showAuthLock = showLock;
+
+    if (this.authForm) {
+      this.authForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const key = this.authTokenInput ? this.authTokenInput.value.trim() : '';
+        if (!key) return;
+        try {
+          await API.login(key);
+          if (this.authTokenInput) this.authTokenInput.value = '';
+          this._onAuthenticated();
+        } catch (err) {
+          showLock(err.message || 'Invalid operator access key.');
+        }
+      });
+    }
+
+    if (this.btnAuthLogout) {
+      this.btnAuthLogout.addEventListener('click', async () => {
+        try { await API.logout(); } catch (_) {}
+        showLock('Session locked. Enter your Operator Access Key to continue.');
+      });
+    }
+
+    window.addEventListener('argus:unauthorized', () => {
+      if (this._authenticated || !this.authOverlay || this.authOverlay.style.display !== 'flex') {
+        showLock('Your session expired or was locked. Please re-enter the access key.');
+      }
+    });
+  }
+
+  _onAuthenticated() {
+    this._authenticated = true;
+    if (this.authErrorMsg) this.authErrorMsg.style.display = 'none';
+    if (this.authOverlay) this.authOverlay.style.display = 'none';
+    if (!this._started) {
+      this._started = true;
+      this.loadLiveMatrix();
+      this.startPolling();
+    } else {
+      this.loadLiveMatrix();
+      this.startPolling();
+    }
+  }
+
+  async bootstrapSession() {
+    // Exchange URL fragment #token=... once and immediately scrub it from browser history
+    try {
+      const hash = window.location.hash || '';
+      const match = hash.match(/(?:^#|&)token=([^&]+)/);
+      if (match && match[1]) {
+        const fragToken = decodeURIComponent(match[1]);
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        try {
+          await API.login(fragToken);
+          this._onAuthenticated();
+          return;
+        } catch (err) {
+          this._showAuthLock(err.message || 'Launch token was rejected. Enter the access key from the server terminal.');
+          return;
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const status = await API.getAuthStatus();
+      if (status && status.authenticated) {
+        this._onAuthenticated();
+      } else {
+        this._showAuthLock('');
+      }
+    } catch (_) {
+      this._showAuthLock('Unable to verify session. Enter the Operator Access Key.');
+    }
+  }
+
+  initTopologyExchange() {
+    const btnAutoLink = document.getElementById('btn-topo-autolink');
+    const btnImport = document.getElementById('btn-topo-import');
+    const btnExport = document.getElementById('btn-topo-export');
+    const btnExportImg = document.getElementById('btn-topo-export-img');
+    const importOverlay = document.getElementById('topo-import-overlay');
+    const btnImportClose = document.getElementById('btn-topo-import-close');
+    const btnImportCancel = document.getElementById('btn-topo-import-cancel');
+    const btnImportSubmit = document.getElementById('btn-topo-import-submit');
+    const fileInput = document.getElementById('topo-import-file');
+    const jsonTextarea = document.getElementById('topo-import-json');
+    const modeSelect = document.getElementById('topo-import-mode');
+    const autoLinkChk = document.getElementById('topo-import-autolink');
+
+    const closeImport = () => {
+      if (importOverlay) importOverlay.style.display = 'none';
+    };
+
+    const syncLoadedGraph = async (graphData) => {
+      if (this.graphCanvas && graphData) {
+        this.graphCanvas.loadGraph(graphData);
+        if (typeof this.refreshListView === 'function') this.refreshListView(graphData);
+        if (typeof this.updateFilterDropdowns === 'function') this.updateFilterDropdowns();
+      }
+      await this.loadLiveMatrix();
+    };
+
+    if (btnAutoLink) {
+      btnAutoLink.addEventListener('click', async () => {
+        try {
+          const res = await API.autoLinkGraph();
+          await syncLoadedGraph(res.graph);
+          this.showToast(`Auto-linked ${res.edges_added || 0} connection(s) using topology rules.`, 'success');
+        } catch (err) {
+          this.showToast(`Auto-link failed: ${err.message}`, 'error');
+        }
+      });
+    }
+
+    if (btnExport) {
+      btnExport.addEventListener('click', () => {
+        const a = document.createElement('a');
+        a.href = API.getGraphExportUrl('Argus Topology Map');
+        a.download = 'argus_topology.topology.json';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        this.showToast('Exported standardized argus.topology map JSON.', 'success');
+      });
+    }
+
+    if (btnExportImg) {
+      btnExportImg.addEventListener('click', async () => {
+        try {
+          if (!this.graphCanvas) {
+            this.graphCanvas = new GraphCanvas(this, 'graph-canvas');
+          }
+          if (!this.graphCanvas.nodes || this.graphCanvas.nodes.length === 0) {
+            const g = await API.getGraph();
+            if (g) this.graphCanvas.loadGraph(g);
+          }
+          if (this.graphCanvas.exportMapPng()) {
+            this.showToast('Exported topology map diagram as PNG.', 'success');
+          } else {
+            this.showToast('Could not render topology map image.', 'error');
+          }
+        } catch (err) {
+          this.showToast(`Map image export failed: ${err.message}`, 'error');
+        }
+      });
+    }
+
+    if (btnImport && importOverlay) {
+      btnImport.addEventListener('click', () => {
+        if (fileInput) fileInput.value = '';
+        importOverlay.style.display = 'flex';
+      });
+    }
+    if (btnImportClose) btnImportClose.addEventListener('click', closeImport);
+    if (btnImportCancel) btnImportCancel.addEventListener('click', closeImport);
+
+    if (fileInput && jsonTextarea) {
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        try {
+          jsonTextarea.value = await file.text();
+        } catch (err) {
+          this.showToast(`Failed to read file: ${err.message}`, 'error');
+        }
+      });
+    }
+
+    if (btnImportSubmit) {
+      btnImportSubmit.addEventListener('click', async () => {
+        const raw = jsonTextarea ? jsonTextarea.value.trim() : '';
+        if (!raw) {
+          this.showToast('Select a topology JSON file or paste JSON first.', 'error');
+          return;
+        }
+        let pkg;
+        try {
+          pkg = JSON.parse(raw);
+        } catch (err) {
+          this.showToast(`Invalid JSON: ${err.message}`, 'error');
+          return;
+        }
+        try {
+          const mode = modeSelect ? modeSelect.value : 'replace';
+          const autoLink = autoLinkChk ? Boolean(autoLinkChk.checked) : true;
+          const res = await API.importGraphStandard(pkg, mode, autoLink);
+          closeImport();
+          await syncLoadedGraph(res.graph);
+          this.showToast(
+            `Imported map (${res.cameras_added} added, ${res.edges_auto_linked || 0} auto-linked edges).`,
+            'success'
+          );
+        } catch (err) {
+          this.showToast(`Import failed: ${err.message}`, 'error');
+        }
+      });
+    }
+  }
+
+  initEvidenceExportModal() {
+    const overlay = document.getElementById('evidence-export-overlay');
+    const btnClose = document.getElementById('btn-evidence-export-close');
+    const btnCancel = document.getElementById('btn-evidence-export-cancel');
+    const btnSubmit = document.getElementById('btn-evidence-export-submit');
+    const statusEl = document.getElementById('evidence-export-status');
+    const subtitleEl = document.getElementById('evidence-export-subtitle');
+    const chkVideo = document.getElementById('ev-opt-video');
+    const chkPath = document.getElementById('ev-opt-path');
+    const chkMap = document.getElementById('ev-opt-map');
+    const chkGallery = document.getElementById('ev-opt-gallery-audit');
+
+    const closeModal = () => {
+      if (overlay) overlay.style.display = 'none';
+      this._pendingEvidenceCaseId = null;
+    };
+
+    this.openEvidenceExportModal = (caseId = null, defaults = null) => {
+      this._pendingEvidenceCaseId = caseId || null;
+      if (subtitleEl) {
+        subtitleEl.textContent = caseId
+          ? `Select evidence components to bundle for case '${caseId}'.`
+          : 'Select one or more components to include in the SHA-256 verified bundle.';
+      }
+      if (defaults) {
+        if (chkVideo) chkVideo.checked = Boolean(defaults.video);
+        if (chkPath) chkPath.checked = Boolean(defaults.targetPath);
+        if (chkMap) chkMap.checked = Boolean(defaults.topologyMap);
+        if (chkGallery) chkGallery.checked = Boolean(defaults.galleryAudit);
+      } else {
+        if (chkVideo) chkVideo.checked = true;
+        if (chkPath) chkPath.checked = true;
+        if (chkMap) chkMap.checked = true;
+        if (chkGallery) chkGallery.checked = Boolean(caseId);
+      }
+      if (statusEl) statusEl.textContent = '';
+      if (overlay) overlay.style.display = 'flex';
+    };
+
+    if (btnClose) btnClose.addEventListener('click', closeModal);
+    if (btnCancel) btnCancel.addEventListener('click', closeModal);
+
+    if (btnSubmit) {
+      btnSubmit.addEventListener('click', async () => {
+        const include_video = chkVideo ? Boolean(chkVideo.checked) : false;
+        const include_target_path = chkPath ? Boolean(chkPath.checked) : false;
+        const include_topology_map = chkMap ? Boolean(chkMap.checked) : false;
+        const include_gallery_audit = chkGallery ? Boolean(chkGallery.checked) : false;
+
+        if (!include_video && !include_target_path && !include_topology_map && !include_gallery_audit) {
+          if (statusEl) statusEl.textContent = 'Select at least one evidence option above.';
+          return;
+        }
+
+        btnSubmit.disabled = true;
+        if (statusEl) statusEl.textContent = 'Rendering and packaging selected evidence...';
+
+        try {
+          let target_path_png_b64 = null;
+          let topology_map_png_b64 = null;
+
+          if (include_target_path) {
+            const trail = (this.currentStatus && this.currentStatus.transit_history) ? this.currentStatus.transit_history : [];
+            if (trail.length > 0 && typeof this.renderTransitTrailPngDataUrl === 'function') {
+              target_path_png_b64 = this.renderTransitTrailPngDataUrl(trail, this.currentStatus);
+            }
+          }
+
+          if (include_topology_map) {
+            if (!this.graphCanvas) {
+              this.graphCanvas = new GraphCanvas(this, 'graph-canvas');
+            }
+            if (!this.graphCanvas.nodes || this.graphCanvas.nodes.length === 0) {
+              try {
+                const g = await API.getGraph();
+                if (g && Array.isArray(g.cameras)) {
+                  this.graphCanvas.nodes = g.cameras;
+                  this.graphCanvas.edges = g.edges || [];
+                }
+              } catch (_) {}
+            }
+            if (typeof this.graphCanvas.exportImageDataUrl === 'function') {
+              topology_map_png_b64 = this.graphCanvas.exportImageDataUrl('Argus Evidence Topology Map');
+            }
+          }
+
+          const payload = {
+            include_video,
+            include_target_path,
+            include_topology_map,
+            include_gallery_audit,
+            target_path_png_b64,
+            topology_map_png_b64,
+          };
+
+          if (this._pendingEvidenceCaseId) {
+            const cid = this._pendingEvidenceCaseId;
+            closeModal();
+            if (this.exportContainer) {
+              this.exportContainer.style.display = 'flex';
+              this.exportDownloadLink.style.display = 'none';
+              this.exportStatus.textContent = 'Packaging selected case evidence...';
+              this.exportProgressBar.style.width = '15%';
+            }
+            await API.startCaseExportSelective(cid, payload);
+            this.pollExportStatus(cid);
+            this.showToast(`Started selective evidence export for case '${cid}'.`, 'info');
+          } else {
+            const res = await API.exportEvidenceSelective(payload);
+            closeModal();
+            if (res && res.download_url) {
+              const a = document.createElement('a');
+              a.href = res.download_url;
+              a.download = res.filename || 'ARGUS_EVIDENCE.zip';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+            }
+            const warnTxt = (res.warnings && res.warnings.length) ? ` (${res.warnings[0]})` : '';
+            this.showToast(`Evidence package downloaded: ${res.filename}${warnTxt}`, 'success');
+          }
+        } catch (err) {
+          if (statusEl) statusEl.textContent = err.message || 'Export failed.';
+          this.showToast(`Evidence export failed: ${err.message}`, 'error');
+        } finally {
+          btnSubmit.disabled = false;
+        }
+      });
+    }
   }
 
   initElements() {
@@ -150,8 +511,8 @@ class SurveillanceApp {
         localStorage.setItem('argus-theme', mode);
       } catch (_) {}
     }
-    if (this.graphCanvas && typeof this.graphCanvas.render === 'function') {
-      this.graphCanvas.render();
+    if (this.graphCanvas && typeof this.graphCanvas.draw === 'function') {
+      this.graphCanvas.draw();
     }
   }
 
@@ -838,37 +1199,21 @@ class SurveillanceApp {
       btnRefresh.addEventListener('click', refreshCamerasFn);
     }
 
-    // Forensic Export
+    // Forensic Export — opens checkbox-based selective Evidence Export popup
     if (this.btnForensicExport) {
-      this.btnForensicExport.addEventListener('click', async () => {
-        try {
-          this.btnForensicExport.disabled = true;
-          this.btnForensicExport.classList.add('exporting');
-          this.btnForensicExport.innerHTML = '🔄 Exporting...';
-          this.showToast('Starting forensic clip export. This may take a moment...', 'info');
-          
-          const res = await API.exportForensicClip();
-          if (res.success) {
-            this.pollForensicExportStatus();
-          } else {
-            throw new Error(res.error || 'Failed to start export');
-          }
-        } catch (err) {
-          this.showToast(`Forensic export error: ${err.message}`, 'error');
-          this.resetForensicBtn();
+      this.btnForensicExport.addEventListener('click', () => {
+        if (typeof this.openEvidenceExportModal === 'function') {
+          this.openEvidenceExportModal(null, { video: true, targetPath: true, topologyMap: true, galleryAudit: false });
         }
       });
     }
 
-    // Export Transit Trail Flowchart
+    // Export Transit Trail — opens checkbox-based selective Evidence Export popup
     if (this.btnExportTrail) {
       this.btnExportTrail.addEventListener('click', () => {
-        const trail = (this.currentStatus && this.currentStatus.transit_history) ? this.currentStatus.transit_history : [];
-        if (!trail || trail.length === 0) {
-          this.showToast('No cross-camera movement recorded yet to export.', 'warning');
-          return;
+        if (typeof this.openEvidenceExportModal === 'function') {
+          this.openEvidenceExportModal(null, { video: false, targetPath: true, topologyMap: true, galleryAudit: false });
         }
-        this.exportTransitTrailFlowchart(trail, this.currentStatus);
       });
     }
 
@@ -1018,39 +1363,46 @@ class SurveillanceApp {
     };
 
 
+    this.pollExportStatus = (cid) => {
+        if (this.exportPollTimer) clearInterval(this.exportPollTimer);
+        this.exportPollTimer = setInterval(async () => {
+            try {
+                const status = await API.getExportStatus(cid);
+                if (status.status === 'completed') {
+                    clearInterval(this.exportPollTimer);
+                    this.exportStatus.textContent = 'Package ready!';
+                    this.exportProgressBar.style.width = '100%';
+                    this.exportProgressBar.style.backgroundColor = '';
+                    this.exportDownloadLink.style.display = 'block';
+                    this.exportDownloadLink.href = `${API.baseUrl}/api/cases/${encodeURIComponent(cid)}/export/download`;
+                } else if (status.status === 'error') {
+                    clearInterval(this.exportPollTimer);
+                    this.exportStatus.textContent = 'Error: ' + status.error;
+                    this.exportProgressBar.style.backgroundColor = 'var(--text-danger)';
+                }
+            } catch (e) {
+                // Ignore transient poll errors
+            }
+        }, 2000);
+    };
+
     this.exportCase = async (cid) => {
+        if (typeof this.openEvidenceExportModal === 'function') {
+            this.openEvidenceExportModal(cid, { video: true, targetPath: true, topologyMap: true, galleryAudit: true });
+            return;
+        }
         if (!this.exportContainer) return;
         this.exportContainer.style.display = 'flex';
         this.exportDownloadLink.style.display = 'none';
         this.exportStatus.textContent = 'Starting export task...';
+        this.exportProgressBar.style.backgroundColor = '';
         this.exportProgressBar.style.width = '10%';
-        
+
         try {
             await API.startExport(cid);
             this.exportStatus.textContent = 'Packaging evidence... this may take a moment.';
             this.exportProgressBar.style.width = '50%';
-            
-            // Start polling
-            if (this.exportPollTimer) clearInterval(this.exportPollTimer);
-            this.exportPollTimer = setInterval(async () => {
-                try {
-                    const status = await API.getExportStatus(cid);
-                    if (status.status === 'completed') {
-                        clearInterval(this.exportPollTimer);
-                        this.exportStatus.textContent = 'Package ready!';
-                        this.exportProgressBar.style.width = '100%';
-                        this.exportDownloadLink.style.display = 'block';
-                        this.exportDownloadLink.href = `${API.baseUrl}/api/cases/${encodeURIComponent(cid)}/export/download`;
-                    } else if (status.status === 'error') {
-                        clearInterval(this.exportPollTimer);
-                        this.exportStatus.textContent = 'Error: ' + status.error;
-                        this.exportProgressBar.style.backgroundColor = 'var(--text-danger)';
-                    }
-                } catch (e) {
-                    // Ignore poll errors
-                }
-            }, 2000);
-            
+            this.pollExportStatus(cid);
         } catch (err) {
             this.exportStatus.textContent = `Failed: ${err.message}`;
             this.exportProgressBar.style.backgroundColor = 'var(--text-danger)';
@@ -1370,7 +1722,7 @@ class SurveillanceApp {
       if (key === 'escape') {
         e.preventDefault();
         const openModal = document.querySelector(
-          '#shortcuts-overlay[style*="display: flex"], #settings-overlay[style*="display: flex"], #case-overlay[style*="display: flex"], #annotation-overlay[style*="display: flex"], #video-dir-modal[style*="display: flex"], #bulk-import-overlay[style*="display: flex"], #handoff-overlay[style*="display: flex"]'
+          '#shortcuts-overlay[style*="display: flex"], #settings-overlay[style*="display: flex"], #case-overlay[style*="display: flex"], #annotation-overlay[style*="display: flex"], #video-dir-modal[style*="display: flex"], #bulk-import-overlay[style*="display: flex"], #handoff-overlay[style*="display: flex"], #topo-import-overlay[style*="display: flex"], #evidence-export-overlay[style*="display: flex"]'
         );
         if (openModal) {
           openModal.style.display = 'none';
@@ -2681,10 +3033,9 @@ class SurveillanceApp {
     }
   }
 
-  exportTransitTrailFlowchart(trail, st = null) {
+  _buildTransitTrailCanvas(trail, st = null) {
     if (!trail || trail.length === 0) {
-      this.showToast('No cross-camera movement recorded yet to export.', 'warning');
-      return;
+      return null;
     }
 
     try {
@@ -2964,11 +3315,30 @@ class SurveillanceApp {
       ctx.fillText(`REPORT ID: ${reportId} • CONFIDENTIAL`, canvas.width - 60, footerY + 25);
       ctx.textAlign = 'left';
 
-      // Convert to blob and trigger download
+      this._lastTrailCanvasTargetId = targetId;
+      return canvas;
+    } catch (err) {
+      console.error('[TRAIL EXPORT] Failed to build flowchart diagram:', err);
+      return null;
+    }
+  }
+
+  renderTransitTrailPngDataUrl(trail, st = null) {
+    const canvas = this._buildTransitTrailCanvas(trail, st);
+    return canvas ? canvas.toDataURL('image/png') : null;
+  }
+
+  exportTransitTrailFlowchart(trail, st = null) {
+    if (!trail || trail.length === 0) {
+      this.showToast('No cross-camera movement recorded yet to export.', 'warning');
+      return;
+    }
+    try {
+      const canvas = this._buildTransitTrailCanvas(trail, st);
+      if (!canvas) throw new Error('Canvas 2D context not available');
+      const targetId = this._lastTrailCanvasTargetId || 'TARGET';
       canvas.toBlob((blob) => {
-        if (!blob) {
-          throw new Error('Canvas conversion to blob failed');
-        }
+        if (!blob) throw new Error('Canvas conversion to blob failed');
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -2979,7 +3349,6 @@ class SurveillanceApp {
         a.click();
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(url), 2000);
-
         this.showToast('Forensic transit trail flowchart exported successfully!', 'success');
       }, 'image/png');
     } catch (err) {

@@ -31,6 +31,118 @@
   </script>
   <div id="app" class="app-container">
 
+    <!-- Operator Authentication Lock Screen -->
+    <div id="auth-overlay" class="overlay" style="display: none;">
+      <div class="handoff-modal modal-dialog auth-card">
+        <div class="auth-logo" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </div>
+        <div>
+          <h2 class="modal-title" style="justify-content: center;">Argus Secured Console</h2>
+          <span class="modal-subtitle">Enter the Operator Access Key printed in the server terminal to unlock live feeds, gallery, and controls.</span>
+        </div>
+        <div id="auth-error-msg" class="auth-error"></div>
+        <form id="form-auth-login" class="topo-form" autocomplete="off">
+          <div class="form-row" style="text-align: left;">
+            <label for="auth-token-input">Operator Access Key</label>
+            <input type="password" id="auth-token-input" class="neu-input mono-font" placeholder="Paste access key..." required>
+          </div>
+          <button type="submit" id="btn-auth-submit" class="btn btn-primary btn-block">Unlock Operations Center</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Standardized Topology Map Import Modal -->
+    <div id="topo-import-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title modal-title-accent">Import Standardized Topology Map</h3>
+            <span class="modal-subtitle">Supports <code>argus.topology</code> v2 packages and legacy graph JSON</span>
+          </div>
+          <button type="button" id="btn-topo-import-close" class="btn btn-secondary btn-icon-close" aria-label="Close import modal">&times;</button>
+        </div>
+        <div class="form-row">
+          <label for="topo-import-file">Select Topology JSON File</label>
+          <input type="file" id="topo-import-file" accept=".json,application/json" class="neu-input">
+        </div>
+        <div class="form-row">
+          <label for="topo-import-json">Or Paste Topology JSON</label>
+          <textarea id="topo-import-json" class="neu-textarea" rows="8" placeholder='{"format":"argus.topology","schema_version":2,"cameras":[...],"edges":[...]}'></textarea>
+        </div>
+        <div class="form-inline-row">
+          <div class="form-row" style="flex: 1;">
+            <label for="topo-import-mode">Import Mode</label>
+            <select id="topo-import-mode">
+              <option value="replace">Replace current map</option>
+              <option value="merge">Merge with current map</option>
+            </select>
+          </div>
+          <div class="form-row form-checkbox" style="padding-bottom: 6px;">
+            <label><input type="checkbox" id="topo-import-autolink" checked> Auto-link cameras</label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btn-topo-import-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="button" id="btn-topo-import-submit" class="btn btn-primary">Import Map</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Selective Evidence Export Popup (Checkbox Bundle) -->
+    <div id="evidence-export-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title modal-title-accent">Export Evidence Package</h3>
+            <span id="evidence-export-subtitle" class="modal-subtitle">Select one or more components to include in the SHA-256 verified bundle.</span>
+          </div>
+          <button type="button" id="btn-evidence-export-close" class="btn btn-secondary btn-icon-close" aria-label="Close export modal">&times;</button>
+        </div>
+
+        <div class="evidence-options-grid">
+          <label class="evidence-option-card">
+            <input type="checkbox" id="ev-opt-video" checked>
+            <span class="evidence-option-text">
+              <span class="evidence-option-title">Video Clip</span>
+              <span class="evidence-option-desc">Recorded forensic target clip (<code>.mp4</code> / <code>.avi</code>) or stitched case journey video.</span>
+            </span>
+          </label>
+          <label class="evidence-option-card">
+            <input type="checkbox" id="ev-opt-path" checked>
+            <span class="evidence-option-text">
+              <span class="evidence-option-title">Target Path</span>
+              <span class="evidence-option-desc">Cross-camera transit trail flowchart diagram (<code>.png</code>) and structured path JSON.</span>
+            </span>
+          </label>
+          <label class="evidence-option-card">
+            <input type="checkbox" id="ev-opt-map" checked>
+            <span class="evidence-option-text">
+              <span class="evidence-option-title">Topology Map</span>
+              <span class="evidence-option-desc">Rendered topology map image (<code>.png</code>) and standardized <code>argus.topology</code> JSON.</span>
+            </span>
+          </label>
+          <label class="evidence-option-card">
+            <input type="checkbox" id="ev-opt-gallery-audit">
+            <span class="evidence-option-text">
+              <span class="evidence-option-title">Gallery &amp; Audit Log</span>
+              <span class="evidence-option-desc">Target appearance crops plus hash-chain verified forensic audit log (<code>.json</code>).</span>
+            </span>
+          </label>
+        </div>
+
+        <div id="evidence-export-status" class="form-helper-text"></div>
+
+        <div class="modal-footer">
+          <button type="button" id="btn-evidence-export-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="button" id="btn-evidence-export-submit" class="btn btn-primary">Download Evidence</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Settings Overlay -->
     <div id="settings-overlay" class="overlay">
       <div class="handoff-modal modal-dialog">
@@ -557,6 +669,9 @@
                 <span class="shortcut-pill">?</span>
               </button>
               <div class="dropdown-divider"></div>
+              <button id="btn-auth-logout" class="dropdown-item" title="Lock this console session and require access key">
+                <span>Lock Session</span>
+              </button>
               <button id="btn-quit-global" class="dropdown-item item-danger" title="Safely shutdown all camera pipelines and server (Shortcut: 'q')">
                 <span>System Shutdown</span>
                 <span class="shortcut-pill">Q</span>
@@ -685,6 +800,10 @@
                 <button id="btn-topo-map" class="mode-btn active">Map</button>
                 <button id="btn-topo-list" class="mode-btn">List</button>
               </div>
+              <button id="btn-topo-autolink" class="btn btn-secondary btn-xs" title="Auto-link cameras using zone, floor, and proximity rules">Auto-Link</button>
+              <button id="btn-topo-import" class="btn btn-secondary btn-xs" title="Import standardized argus.topology map JSON">Import Map</button>
+              <button id="btn-topo-export" class="btn btn-secondary btn-xs" title="Export standardized argus.topology map JSON">Export Map</button>
+              <button id="btn-topo-export-img" class="btn btn-secondary btn-xs" title="Export topology map diagram as PNG image">Export PNG</button>
               <button id="btn-bulk-import-open" class="btn btn-secondary btn-xs" title="Bulk Import RTSP">Bulk Import</button>
               <button id="btn-validate" class="btn btn-secondary btn-xs">Validate</button>
               <button id="btn-save" class="btn btn-primary btn-xs">Save Topology</button>

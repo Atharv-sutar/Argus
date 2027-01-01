@@ -16,7 +16,12 @@ from src.core.multi_camera_types import CameraNodeConfig, SourceType
 from src.forensic.clip_recorder import ForensicClipRecorder
 from src.identity.manager import IdentityManager
 from src.multi_camera.camera_graph import CameraGraph
-from src.multi_camera.ui_server import MappingAPIHandler
+from src.multi_camera.ui_server import (
+    MappingAPIHandler,
+    _AUTH_FAILURES,
+    _AUTH_LOCK,
+    _AUTH_SESSIONS,
+)
 from src.recording.retention_manager import RetentionManager
 from src.recording.segment_index import SegmentIndex
 from src.recording.segment_writer import SegmentWriter
@@ -80,6 +85,8 @@ def isolated_handler_state(tmp_path):
         MappingAPIHandler.case_manager,
         getattr(MappingAPIHandler, "audit_logger", None),
         dict(MappingAPIHandler.export_status),
+        MappingAPIHandler.auth_required,
+        MappingAPIHandler.access_token,
     )
     MappingAPIHandler.graph_file = tmp_path / "camera_graph.json"
     MappingAPIHandler.runtime_pipeline = None
@@ -87,9 +94,17 @@ def isolated_handler_state(tmp_path):
     MappingAPIHandler.case_manager = CaseManager(str(tmp_path / "cases"))
     MappingAPIHandler.audit_logger = None
     MappingAPIHandler.export_status = {}
+    MappingAPIHandler.auth_required = False
+    MappingAPIHandler.access_token = None
+    with _AUTH_LOCK:
+        _AUTH_SESSIONS.clear()
+        _AUTH_FAILURES.clear()
     try:
         yield tmp_path
     finally:
+        with _AUTH_LOCK:
+            _AUTH_SESSIONS.clear()
+            _AUTH_FAILURES.clear()
         (
             MappingAPIHandler.graph_file,
             MappingAPIHandler.runtime_pipeline,
@@ -99,6 +114,8 @@ def isolated_handler_state(tmp_path):
             MappingAPIHandler.case_manager,
             MappingAPIHandler.audit_logger,
             MappingAPIHandler.export_status,
+            MappingAPIHandler.auth_required,
+            MappingAPIHandler.access_token,
         ) = saved
 
 
@@ -524,3 +541,124 @@ def test_settings_validation_rejects_out_of_range_values(isolated_handler_state)
             body=json.dumps(bad_payload).encode("utf-8"),
         )
         assert b"400 Bad Request" in resp
+
+
+def _extract_response_headers(resp: bytes) -> dict[str, str]:
+    head = resp.split(b"\r\n\r\n", 1)[0].decode("utf-8", errors="replace")
+    headers: dict[str, str] = {}
+    for line in head.split("\r\n")[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return headers
+
+
+def test_fail_closed_auth_sessions_and_rate_limiting(isolated_handler_state):
+    token = "test-operator-key-0123456789abcdef"
+    MappingAPIHandler.auth_required = True
+    MappingAPIHandler.access_token = token
+
+    # 1. Static shell stays reachable with hardened security headers (CSP + Permissions-Policy)
+    static_resp = _http_request("GET", "/index.html")
+    assert b"200 OK" in static_resp
+    static_hdrs = _extract_response_headers(static_resp)
+    assert "content-security-policy" in static_hdrs
+    assert "frame-ancestors 'none'" in static_hdrs["content-security-policy"]
+    assert "permissions-policy" in static_hdrs
+
+    # 2. Public auth status reports unauthenticated without leaking token
+    status_resp = _http_request("GET", "/api/auth/status")
+    assert b"200 OK" in status_resp
+    status_body = json.loads(status_resp.split(b"\r\n\r\n", 1)[1])
+    assert status_body["auth_required"] is True
+    assert status_body["authenticated"] is False
+    assert token.encode("utf-8") not in status_resp
+    assert "no-store" in _extract_response_headers(status_resp).get("cache-control", "")
+
+    # 3. Every sensitive API endpoint rejects unauthenticated LOOPBACK requests with 401
+    for method, target in (
+        ("GET", "/api/camera/cam_0/stream"),
+        ("GET", "/api/camera/cam_0/frame.jpg"),
+        ("GET", "/api/target/gallery"),
+        ("GET", "/api/stream/events"),
+        ("GET", "/api/graph"),
+        ("GET", "/api/graph/export"),
+        ("GET", "/api/status"),
+        ("GET", "/api/audit/log"),
+        ("GET", "/api/cases"),
+        ("GET", "/api/evidence/download?file=ARGUS_EVIDENCE.zip"),
+        ("POST", "/api/evidence/export"),
+        ("POST", "/api/graph/import"),
+        ("POST", "/api/graph/auto_link"),
+        ("POST", "/api/system/quit"),
+    ):
+        resp = _http_request(
+            method,
+            target,
+            headers={"Content-Type": "application/json"} if method == "POST" else None,
+            body=b"{}" if method == "POST" else b"",
+        )
+        assert resp.startswith(b"HTTP/1.0 401 "), f"Expected 401 for {method} {target}, got {resp[:40]!r}"
+        assert b'WWW-Authenticate: Bearer realm="Argus"' in resp
+
+    # 4. Bearer token unlocks APIs directly
+    bearer_resp = _http_request("GET", "/api/status", headers={"Authorization": f"Bearer {token}"})
+    assert b"200 OK" in bearer_resp
+
+    # 5. Wrong token fails with 401; valid token issues HttpOnly SameSite=Strict session cookie
+    bad_login = _http_request(
+        "POST",
+        "/api/auth/login",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"token": "wrong-key"}).encode("utf-8"),
+    )
+    assert bad_login.startswith(b"HTTP/1.0 401 ")
+
+    ok_login = _http_request(
+        "POST",
+        "/api/auth/login",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"token": token}).encode("utf-8"),
+    )
+    assert b"200 OK" in ok_login
+    set_cookie = _extract_response_headers(ok_login).get("set-cookie", "")
+    assert "argus_session=" in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=Strict" in set_cookie
+    cookie_pair = set_cookie.split(";", 1)[0]
+
+    # Cookie unlocks sensitive GET/POST endpoints and /api/auth/status reports authenticated
+    cookie_status = _http_request("GET", "/api/status", headers={"Cookie": cookie_pair})
+    assert b"200 OK" in cookie_status
+    auth_status = _http_request("GET", "/api/auth/status", headers={"Cookie": cookie_pair})
+    assert json.loads(auth_status.split(b"\r\n\r\n", 1)[1])["authenticated"] is True
+
+    # 6. Logout revokes the session cookie immediately
+    logout_resp = _http_request(
+        "POST",
+        "/api/auth/logout",
+        headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+        body=b"{}",
+    )
+    assert b"200 OK" in logout_resp
+    after_logout = _http_request("GET", "/api/status", headers={"Cookie": cookie_pair})
+    assert after_logout.startswith(b"HTTP/1.0 401 ")
+
+    # 7. Repeated failed logins trigger HTTP 429 rate limiting with Retry-After
+    for _ in range(5):
+        r = _http_request(
+            "POST",
+            "/api/auth/login",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"token": "bad-attempt"}).encode("utf-8"),
+        )
+        assert r.startswith(b"HTTP/1.0 401 ")
+
+    locked = _http_request(
+        "POST",
+        "/api/auth/login",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"token": token}).encode("utf-8"),
+    )
+    assert locked.startswith(b"HTTP/1.0 429 ")
+    assert "retry-after" in _extract_response_headers(locked)

@@ -38,16 +38,22 @@ setup_logging(log_file="logs/topology_matrix.log")
 logger = logging.getLogger("argus.app")
 
 
-def _launch_browser_when_ready(port: int, delay: float = 0.8) -> None:
-    """Opens the web browser to the given port in a background daemon thread."""
+def _launch_browser_when_ready(port: int, delay: float = 0.8, access_token: Optional[str] = None) -> None:
+    """Opens the web browser to the given port in a background daemon thread.
+
+    Passes any ephemeral access token via URL fragment (#token=...) so it is never
+    sent in HTTP request paths, proxy logs, or Referer headers.
+    """
     if os.environ.get("ARGUS_NO_BROWSER") == "1":
         return
 
     def _open() -> None:
         time.sleep(delay)
         url = f"http://127.0.0.1:{port}"
+        if access_token:
+            url = f"{url}/#token={access_token}"
         try:
-            logger.info(f"Automatically opening browser at {url}")
+            logger.info(f"Automatically opening browser at http://127.0.0.1:{port}")
             webbrowser.open(url)
         except Exception as e:
             logger.debug(f"Could not open browser automatically: {e}")
@@ -462,7 +468,7 @@ def run_multi_camera_app(
         if serve_ui:
             server = run_ui_server(port=resolved_port, graph_file=target_graph_file, pipeline=pipeline, block=False)
             logger.info(f"Surveillance Operations Center web UI available at http://127.0.0.1:{resolved_port}")
-            _launch_browser_when_ready(resolved_port)
+            _launch_browser_when_ready(resolved_port, access_token=getattr(server, "argus_access_token", None))
 
         # Register OS termination signals for clean shutdown
         import signal

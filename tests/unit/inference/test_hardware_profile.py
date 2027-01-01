@@ -193,7 +193,11 @@ def test_pipeline_set_reid_model_telemetry_and_ui_endpoint():
 
         server = run_ui_server(port=0, pipeline=pipe, block=False)
         port = server.server_address[1]
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/settings/reid", timeout=5) as resp:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/settings/reid",
+            headers={"Authorization": f"Bearer {server.argus_access_token}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         option_ids = [o["id"] for o in payload["options"]]
         assert "person_reid_youtu" in option_ids

@@ -1284,4 +1284,204 @@ class GraphCanvas {
 
     this.ctx.restore();
   }
+
+  /**
+   * Render a clean, high-DPI standalone PNG diagram of the entire topology graph.
+   * Works even when the Topology tab is currently hidden.
+   */
+  exportImageDataUrl(title = 'Argus Camera Topology Map') {
+    const p = this.getPalette();
+    const nodes = Array.isArray(this.nodes) ? this.nodes : [];
+    const edges = Array.isArray(this.edges) ? this.edges : [];
+    const width = 1280;
+    const height = 760;
+    const scale = 2;
+
+    const off = document.createElement('canvas');
+    off.width = width * scale;
+    off.height = height * scale;
+    const ctx = off.getContext('2d');
+    if (!ctx) return null;
+    ctx.scale(scale, scale);
+
+    // Background & subtle grid
+    ctx.fillStyle = p.dark ? '#1c222e' : '#e4e7ec';
+    ctx.fillRect(0, 0, width, height);
+    ctx.strokeStyle = p.gridMinor;
+    ctx.lineWidth = 1;
+    for (let x = 0; x <= width; x += 40) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke();
+    }
+    for (let y = 0; y <= height; y += 40) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
+    }
+
+    // Accent bar & header
+    ctx.fillStyle = p.accent;
+    ctx.fillRect(0, 0, width, 4);
+    ctx.font = 'bold 20px "Inter", sans-serif';
+    ctx.fillStyle = p.dark ? '#eaeef6' : '#171c26';
+    ctx.fillText(title, 36, 40);
+    ctx.font = '11px "JetBrains Mono", monospace';
+    ctx.fillStyle = p.coordMuted;
+    ctx.fillText(
+      `STANDARD: argus.topology v2  ·  ${nodes.length} Cameras  ·  ${edges.length} Edges  ·  ${new Date().toLocaleString()}`,
+      36,
+      62
+    );
+
+    if (nodes.length === 0) {
+      ctx.font = '14px "Inter", sans-serif';
+      ctx.fillStyle = p.coordMuted;
+      ctx.textAlign = 'center';
+      ctx.fillText('No cameras configured in topology map.', width / 2, height / 2);
+      return off.toDataURL('image/png');
+    }
+
+    // Compute bounds and center inside drawing area
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    nodes.forEach((n) => {
+      minX = Math.min(minX, Number(n.position_x) || 0);
+      maxX = Math.max(maxX, Number(n.position_x) || 0);
+      minY = Math.min(minY, Number(n.position_y) || 0);
+      maxY = Math.max(maxY, Number(n.position_y) || 0);
+    });
+    const padX = 110;
+    const topY = 100;
+    const bottomY = height - 70;
+    const availW = Math.max(200, width - padX * 2);
+    const availH = Math.max(200, bottomY - topY);
+    const spanW = Math.max(180, maxX - minX);
+    const spanH = Math.max(140, maxY - minY);
+    const fit = Math.min(availW / spanW, availH / spanH, 1.5);
+    const cx = width / 2 - ((minX + maxX) / 2) * fit;
+    const cy = (topY + bottomY) / 2 - ((minY + maxY) / 2) * fit;
+    const tx = (x) => (Number(x) || 0) * fit + cx;
+    const ty = (y) => (Number(y) || 0) * fit + cy;
+
+    // Edges
+    for (const edge of edges) {
+      const srcId = edge.source_camera_id || edge.source;
+      const tgtId = edge.target_camera_id || edge.target;
+      const src = nodes.find((n) => n.camera_id === srcId);
+      const tgt = nodes.find((n) => n.camera_id === tgtId);
+      if (!src || !tgt) continue;
+      const x1 = tx(src.position_x), y1 = ty(src.position_y);
+      const x2 = tx(tgt.position_x), y2 = ty(tgt.position_y);
+
+      let col = p.accent;
+      if (edge.edge_type === 'overlap') col = p.success;
+      if (edge.edge_type === 'travel') col = p.warning;
+      if (edge.enabled === false) col = p.muted;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2.2;
+      if (edge.edge_type === 'travel') ctx.setLineDash([7, 6]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const midX = (x1 + x2) / 2;
+      const midY = (y1 + y2) / 2;
+      const lbl = edge.edge_type === 'overlap' ? 'OVERLAP' : `${edge.expected_typical_transition_s || 4.5}s`;
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      const lw = ctx.measureText(lbl).width + 12;
+      ctx.fillStyle = p.pillBg;
+      ctx.fillRect(midX - lw / 2, midY - 9, lw, 18);
+      ctx.strokeStyle = p.pillBorder;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(midX - lw / 2, midY - 9, lw, 18);
+      ctx.fillStyle = p.pillText;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(lbl, midX, midY);
+      ctx.restore();
+    }
+
+    // Nodes
+    const r = 24;
+    for (const node of nodes) {
+      const x = tx(node.position_x);
+      const y = ty(node.position_y);
+      const stroke = node.enabled === false ? p.muted : p.accent;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.shadowColor = p.nodeShadowDark;
+      ctx.shadowOffsetX = 4;
+      ctx.shadowOffsetY = 4;
+      ctx.shadowBlur = 10;
+      ctx.fillStyle = p.nodeFill;
+      ctx.fill();
+      ctx.restore();
+
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(x, y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = stroke;
+      ctx.fill();
+
+      const label = node.name || node.camera_id;
+      const sub = [node.camera_id, node.floor, node.zone].filter(Boolean).join(' · ');
+      ctx.font = '600 11.5px "Inter", sans-serif';
+      const tw = Math.max(ctx.measureText(label).width, ctx.measureText(sub).width * 0.85) + 18;
+      ctx.fillStyle = p.pillBg;
+      ctx.fillRect(x - tw / 2, y + r + 8, tw, sub ? 32 : 21);
+      ctx.strokeStyle = p.pillBorder;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x - tw / 2, y + r + 8, tw, sub ? 32 : 21);
+      ctx.fillStyle = p.pillText;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(label, x, y + r + 12);
+      if (sub) {
+        ctx.font = '9px "JetBrains Mono", monospace';
+        ctx.fillStyle = p.coordMuted;
+        ctx.fillText(sub, x, y + r + 26);
+      }
+    }
+
+    // Legend bar
+    const ly = height - 30;
+    const legendItems = [
+      { color: p.accent, text: 'Adjacent' },
+      { color: p.success, text: 'Overlap' },
+      { color: p.warning, text: 'Travel' },
+    ];
+    let lx = 36;
+    ctx.font = '600 11px "Inter", sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    for (const item of legendItems) {
+      ctx.fillStyle = item.color;
+      ctx.fillRect(lx, ly - 2, 16, 4);
+      ctx.fillStyle = p.pillText;
+      ctx.fillText(item.text, lx + 22, ly);
+      lx += 110;
+    }
+
+    return off.toDataURL('image/png');
+  }
+
+  exportMapPng() {
+    const dataUrl = this.exportImageDataUrl('Argus Camera Topology Map');
+    if (!dataUrl) return false;
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    a.download = `argus_topology_map_${stamp}.png`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return true;
+  }
 }

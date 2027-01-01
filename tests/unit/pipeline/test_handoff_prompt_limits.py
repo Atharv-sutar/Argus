@@ -178,6 +178,7 @@ def test_accept_handoff_via_api_switches_camera_and_blocks_immediate_bounce(tmp_
 
     server = run_ui_server(port=0, graph_file=str(graph_path), pipeline=pipe, block=False)
     port = server.server_address[1]
+    auth_hdr = {"Authorization": f"Bearer {server.argus_access_token}"}
     try:
         _seed_target_and_lose_on_cam_a(pipe, det_a, det_b, reid)
 
@@ -186,7 +187,8 @@ def test_accept_handoff_via_api_switches_camera_and_blocks_immediate_bounce(tmp_
         for _ in range(3):
             pipe.step()
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3.0) as resp:
+        req_before = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", headers=auth_hdr)
+        with urllib.request.urlopen(req_before, timeout=3.0) as resp:
             status_before = json.loads(resp.read().decode("utf-8"))
         assert status_before["pending_handoff"] is not None
         assert status_before["pending_handoff"]["camera_id"] == "cam_B"
@@ -194,7 +196,7 @@ def test_accept_handoff_via_api_switches_camera_and_blocks_immediate_bounce(tmp_
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/handoff/confirm",
             data=b"{}",
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth_hdr},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=3.0) as resp:
@@ -203,7 +205,8 @@ def test_accept_handoff_via_api_switches_camera_and_blocks_immediate_bounce(tmp_
         assert pipe.active_camera_id == "cam_B"
         assert pipe._pending_handoff_cam is None
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3.0) as resp:
+        req_after = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", headers=auth_hdr)
+        with urllib.request.urlopen(req_after, timeout=3.0) as resp:
             status_after = json.loads(resp.read().decode("utf-8"))
         assert status_after["pending_handoff"] is None
 

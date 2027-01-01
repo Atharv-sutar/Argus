@@ -216,6 +216,7 @@ def test_load_directory_and_switch_source_clear_target_and_stream_exits_on_remov
 
     server = run_ui_server(port=0, graph_file=str(graph_path), pipeline=pipe, block=False)
     port = server.server_address[1]
+    auth_hdr = {"Authorization": f"Bearer {server.argus_access_token}"}
     time.sleep(0.1)
 
     try:
@@ -223,7 +224,7 @@ def test_load_directory_and_switch_source_clear_target_and_stream_exits_on_remov
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/cameras/load_directory",
             data=json.dumps({"directory": str(tmp_path)}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth_hdr},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=3.0) as resp:
@@ -234,7 +235,8 @@ def test_load_directory_and_switch_source_clear_target_and_stream_exits_on_remov
 
         # 2. Removed camera MJPEG stream terminates immediately instead of spinning in STANDBY
         t0 = time.time()
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/camera/old_cam/stream", timeout=2.0) as stream_resp:
+        stream_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/camera/old_cam/stream", headers=auth_hdr)
+        with urllib.request.urlopen(stream_req, timeout=2.0) as stream_resp:
             body = stream_resp.read(1024)
         elapsed = time.time() - t0
         assert elapsed < 1.5
@@ -245,7 +247,7 @@ def test_load_directory_and_switch_source_clear_target_and_stream_exits_on_remov
         req_live = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/system/switch_source",
             data=json.dumps({"mode": "live", "camera_id": "vid_0"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **auth_hdr},
             method="POST",
         )
         with urllib.request.urlopen(req_live, timeout=3.0) as resp:

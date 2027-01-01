@@ -2655,6 +2655,99 @@ textarea::placeholder {
 
 #annotation-overlay { z-index: 1100; }
 #case-overlay { z-index: 1200; }
+#topo-import-overlay { z-index: 1250; }
+#evidence-export-overlay { z-index: 1300; }
+#auth-overlay {
+  z-index: 2500;
+  background: var(--neu-surface);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.auth-card {
+  max-width: 420px;
+  text-align: center;
+  padding: 32px 28px;
+  gap: 16px;
+}
+
+.auth-logo {
+  width: 56px;
+  height: 56px;
+  margin: 0 auto;
+  border-radius: var(--radius-lg);
+  background: linear-gradient(var(--neu-light-angle), var(--neu-face-dark), var(--neu-face-light));
+  box-shadow: var(--neu-raised);
+  border: 1px solid var(--neu-border);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.auth-error {
+  display: none;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Evidence Export Checkbox Option Cards */
+.evidence-options-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.evidence-option-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--neu-surface);
+  box-shadow: var(--neu-raised-xs);
+  border: 1px solid var(--neu-border);
+  cursor: pointer;
+  transition: border-color 150ms ease, box-shadow var(--ease-release);
+}
+
+.evidence-option-card:hover {
+  border-color: var(--accent-border);
+}
+
+.evidence-option-card input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.evidence-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  min-width: 0;
+}
+
+.evidence-option-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.evidence-option-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
 
 .handoff-modal,
 .modal-dialog,

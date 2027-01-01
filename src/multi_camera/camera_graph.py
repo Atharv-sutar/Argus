@@ -6,20 +6,36 @@ UNUSED:
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
-import heapq
+import math
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from src.core.multi_camera_types import (
     CameraEdgeConfig,
     CameraNodeConfig,
     EdgeDirection,
+    EdgeType,
 )
 
 logger = logging.getLogger(__name__)
+
+TOPOLOGY_FORMAT = "argus.topology"
+TOPOLOGY_SCHEMA_VERSION = 2
+
+DEFAULT_AUTO_LINK_RULES: Dict[str, Any] = {
+    "enabled": True,
+    "match_zone": True,
+    "match_floor": True,
+    "max_distance_px": 360.0,
+    "default_edge_type": "adjacent",
+    "default_transit_s": 5.0,
+    "connect_unlinked": True,
+}
 
 
 class CameraGraph:
@@ -348,16 +364,244 @@ class CameraGraph:
 
         return errors
 
+    # --- Auto-Linking & Standardized Exchange Format ---
+
+    def _normalize_auto_link_rules(self, rules: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        merged = dict(DEFAULT_AUTO_LINK_RULES)
+        if isinstance(rules, dict):
+            for key in DEFAULT_AUTO_LINK_RULES:
+                if key in rules and rules[key] is not None:
+                    merged[key] = rules[key]
+        try:
+            merged["max_distance_px"] = max(0.0, float(merged["max_distance_px"]))
+        except (ValueError, TypeError):
+            merged["max_distance_px"] = float(DEFAULT_AUTO_LINK_RULES["max_distance_px"])
+        try:
+            merged["default_transit_s"] = max(0.1, float(merged["default_transit_s"]))
+        except (ValueError, TypeError):
+            merged["default_transit_s"] = float(DEFAULT_AUTO_LINK_RULES["default_transit_s"])
+        return merged
+
+    def _ensure_layout_positions(self) -> None:
+        """Assign clean grid coordinates if imported cameras lack positioned coordinates."""
+        nodes = list(self._nodes.values())
+        if len(nodes) <= 1:
+            return
+        unique_positions = {(round(n.position_x, 1), round(n.position_y, 1)) for n in nodes}
+        if len(unique_positions) > 1:
+            return
+        cols = 3 if len(nodes) >= 3 else len(nodes)
+        for idx, node in enumerate(nodes):
+            col = idx % cols
+            row = idx // cols
+            node.position_x = 180.0 + col * 260.0
+            node.position_y = 140.0 + row * 190.0
+
+    def auto_link_cameras(self, rules: Optional[Dict[str, Any]] = None) -> int:
+        """Automatically connect cameras using zone, floor, spatial proximity, or chain rules.
+
+        Preserves all existing edges. Returns the number of newly added edges.
+        """
+        cfg = self._normalize_auto_link_rules(rules)
+        if not cfg.get("enabled", True):
+            return 0
+
+        self._ensure_layout_positions()
+        nodes = list(self._nodes.values())
+        if len(nodes) < 2:
+            return 0
+
+        default_edge_raw = str(cfg.get("default_edge_type", "adjacent")).lower().strip()
+        try:
+            default_edge_type = EdgeType(default_edge_raw)
+        except ValueError:
+            default_edge_type = EdgeType.ADJACENT
+        default_transit = float(cfg["default_transit_s"])
+        max_dist = float(cfg["max_distance_px"])
+        added = 0
+
+        def _try_add(src: CameraNodeConfig, tgt: CameraNodeConfig, etype: EdgeType, typical_s: float) -> None:
+            nonlocal added
+            if src.camera_id == tgt.camera_id:
+                return
+            if self.get_edge(src.camera_id, tgt.camera_id) is not None:
+                return
+            min_s = 0.0
+            typ_s = round(max(0.5, typical_s), 2)
+            max_s = round(max(typ_s * 4.0, 30.0), 2)
+            self.add_edge(
+                CameraEdgeConfig(
+                    source_camera_id=src.camera_id,
+                    target_camera_id=tgt.camera_id,
+                    edge_type=etype,
+                    direction=EdgeDirection.BIDIRECTIONAL,
+                    enabled=True,
+                    expected_min_transition_s=min_s,
+                    expected_typical_transition_s=typ_s,
+                    expected_max_transition_s=max_s,
+                )
+            )
+            added += 1
+
+        # 1. Zone match (closest relationship: overlap)
+        if cfg.get("match_zone", True):
+            for i in range(len(nodes)):
+                zi = (nodes[i].zone or "").strip().lower()
+                if not zi:
+                    continue
+                for j in range(i + 1, len(nodes)):
+                    zj = (nodes[j].zone or "").strip().lower()
+                    if zi == zj:
+                        _try_add(nodes[i], nodes[j], EdgeType.OVERLAP, min(default_transit, 2.0))
+
+        # 2. Floor match (same floor cameras linked as adjacent/distance-scaled)
+        if cfg.get("match_floor", True):
+            for i in range(len(nodes)):
+                fi = (nodes[i].floor or "").strip().lower()
+                if not fi:
+                    continue
+                for j in range(i + 1, len(nodes)):
+                    fj = (nodes[j].floor or "").strip().lower()
+                    if fi == fj:
+                        dist = math.hypot(
+                            nodes[j].position_x - nodes[i].position_x,
+                            nodes[j].position_y - nodes[i].position_y,
+                        )
+                        transit = max(1.5, min(25.0, dist / 80.0)) if dist > 1.0 else default_transit
+                        _try_add(nodes[i], nodes[j], default_edge_type, transit)
+
+        # 3. Spatial proximity linking on the logical map canvas
+        if max_dist > 0.0:
+            for i in range(len(nodes)):
+                for j in range(i + 1, len(nodes)):
+                    dist = math.hypot(
+                        nodes[j].position_x - nodes[i].position_x,
+                        nodes[j].position_y - nodes[i].position_y,
+                    )
+                    if 1.0 < dist <= max_dist:
+                        transit = max(1.5, min(30.0, dist / 80.0))
+                        _try_add(nodes[i], nodes[j], default_edge_type, transit)
+
+        # 4. Fallback chain if imported map still has zero edges so search works out of the box
+        if cfg.get("connect_unlinked", True) and self.edge_count() == 0 and len(nodes) >= 2:
+            for i in range(len(nodes) - 1):
+                _try_add(nodes[i], nodes[i + 1], default_edge_type, default_transit)
+
+        return added
+
+    def merge_from(
+        self,
+        other: CameraGraph,
+        auto_link: bool = True,
+        rules: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, int, int]:
+        """Merge another graph's cameras and edges into this graph.
+
+        Returns (added_nodes, updated_nodes, added_edges).
+        """
+        added_nodes = 0
+        updated_nodes = 0
+        added_edges = 0
+        for cid, node in other._nodes.items():
+            if cid in self._nodes:
+                updated_nodes += 1
+            else:
+                added_nodes += 1
+            self.add_node(node)
+        for edge in other._edges.values():
+            if edge.source_camera_id in self._nodes and edge.target_camera_id in self._nodes:
+                if edge.source_camera_id != edge.target_camera_id and self.get_edge(edge.source_camera_id, edge.target_camera_id) is None:
+                    self.add_edge(edge)
+                    added_edges += 1
+        if auto_link:
+            added_edges += self.auto_link_cameras(rules=rules)
+        return added_nodes, updated_nodes, added_edges
+
     # --- Serialization ---
 
     def to_dict(self) -> dict:
         """Serialize the entire graph to a JSON-compatible dictionary."""
         return {
-            "schema_version": 2,
+            "format": TOPOLOGY_FORMAT,
+            "schema_version": TOPOLOGY_SCHEMA_VERSION,
             "cameras": [node.to_dict() for node in self._nodes.values()],
             "edges": [edge.to_dict() for edge in self._edges.values()],
             "background_map": self.background_map,
         }
+
+    def to_standard_package(
+        self,
+        name: str = "Argus Topology Map",
+        description: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+        auto_link_rules: Optional[Dict[str, Any]] = None,
+    ) -> dict:
+        """Export a portable, versioned Argus Topology Exchange package."""
+        meta: Dict[str, Any] = {
+            "name": str(name or "Argus Topology Map"),
+            "description": str(description or ""),
+            "coordinate_system": "canvas_px",
+            "camera_count": self.node_count(),
+            "edge_count": self.edge_count(),
+        }
+        if isinstance(metadata, dict):
+            for k, v in metadata.items():
+                if k not in meta:
+                    meta[k] = v
+        return {
+            "format": TOPOLOGY_FORMAT,
+            "schema_version": TOPOLOGY_SCHEMA_VERSION,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": meta,
+            "auto_link_rules": self._normalize_auto_link_rules(auto_link_rules),
+            "cameras": [node.to_dict() for node in self._nodes.values()],
+            "edges": [edge.to_dict() for edge in self._edges.values()],
+            "background_map": self.background_map,
+        }
+
+    @classmethod
+    def from_standard_package(
+        cls,
+        data: dict,
+        auto_link: bool = True,
+        rules: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[CameraGraph, int]:
+        """Parse either a standardized `argus.topology` package or legacy graph JSON.
+
+        Returns (graph, auto_linked_edge_count).
+        """
+        if not isinstance(data, dict):
+            raise ValueError("Topology package must be a JSON object")
+
+        fmt = data.get("format")
+        if fmt is not None and str(fmt).strip() != TOPOLOGY_FORMAT:
+            raise ValueError(f"Unsupported topology format '{fmt}'; expected '{TOPOLOGY_FORMAT}'")
+
+        raw_ver = data.get("schema_version", data.get("version", 1))
+        try:
+            ver = int(raw_ver)
+        except (ValueError, TypeError):
+            raise ValueError(f"Invalid schema_version: {raw_ver!r}")
+        if ver < 1 or ver > TOPOLOGY_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported topology schema_version {ver} (supported: 1..{TOPOLOGY_SCHEMA_VERSION})"
+            )
+
+        if not isinstance(data.get("cameras", []), list):
+            raise ValueError("'cameras' must be a list")
+        if not isinstance(data.get("edges", []), list):
+            raise ValueError("'edges' must be a list")
+
+        graph = cls.from_dict(data)
+        embedded_rules = data.get("auto_link_rules") if isinstance(data.get("auto_link_rules"), dict) else {}
+        effective_rules = dict(embedded_rules)
+        if isinstance(rules, dict):
+            effective_rules.update(rules)
+
+        auto_linked = 0
+        if auto_link:
+            auto_linked = graph.auto_link_cameras(rules=effective_rules)
+        return graph, auto_linked
 
     @classmethod
     def from_dict(cls, data: dict) -> CameraGraph:
