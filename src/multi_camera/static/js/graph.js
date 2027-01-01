@@ -49,6 +49,72 @@ class GraphCanvas {
     this.startRenderLoop();
   }
 
+  getPalette() {
+    const dark = document.body.classList.contains('theme-dark');
+    if (dark) {
+      return {
+        dark: true,
+        accent: '#60a5fa',
+        accentSoft: 'rgba(96, 165, 250, 0.35)',
+        accentLine: 'rgba(96, 165, 250, 0.55)',
+        success: '#34d399',
+        warning: '#fbbf24',
+        danger: '#f87171',
+        purple: '#a78bfa',
+        muted: '#64748b',
+        gridMinor: 'rgba(148, 163, 184, 0.06)',
+        gridMajor: 'rgba(148, 163, 184, 0.13)',
+        crosshair: 'rgba(96, 165, 250, 0.28)',
+        coordPrimary: 'rgba(96, 165, 250, 0.52)',
+        coordMuted: 'rgba(148, 163, 184, 0.45)',
+        nodeFill: '#242b3a',
+        nodeFillSelected: '#2e384b',
+        nodeFillActive: '#1d3247',
+        nodeFillSearch: '#382f1b',
+        nodeBorderSelected: '#f8fafc',
+        nodeShadowDark: 'rgba(6, 9, 14, 0.72)',
+        nodeShadowLight: 'rgba(64, 78, 102, 0.34)',
+        pillBg: 'rgba(30, 36, 48, 0.94)',
+        pillBorder: 'rgba(255, 255, 255, 0.14)',
+        pillText: '#e2e8f0',
+        minimapBg: 'rgba(30, 36, 48, 0.92)',
+        minimapBorder: 'rgba(255, 255, 255, 0.16)',
+        minimapEdge: 'rgba(148, 163, 184, 0.32)',
+        arrowFill: '#f8fafc',
+      };
+    }
+    return {
+      dark: false,
+      accent: '#1d4ed8',
+      accentSoft: 'rgba(29, 78, 216, 0.22)',
+      accentLine: 'rgba(29, 78, 216, 0.45)',
+      success: '#065f46',
+      warning: '#92400e',
+      danger: '#b91c1c',
+      purple: '#6d28d9',
+      muted: '#64748b',
+      gridMinor: 'rgba(100, 116, 139, 0.09)',
+      gridMajor: 'rgba(100, 116, 139, 0.18)',
+      crosshair: 'rgba(37, 99, 235, 0.28)',
+      coordPrimary: 'rgba(37, 99, 235, 0.62)',
+      coordMuted: 'rgba(71, 85, 105, 0.56)',
+      nodeFill: '#e9ecf1',
+      nodeFillSelected: '#ffffff',
+      nodeFillActive: '#dbeafe',
+      nodeFillSearch: '#fef3c7',
+      nodeBorderSelected: '#1e293b',
+      nodeShadowDark: 'rgba(148, 163, 184, 0.56)',
+      nodeShadowLight: 'rgba(255, 255, 255, 0.92)',
+      pillBg: 'rgba(241, 244, 248, 0.96)',
+      pillBorder: 'rgba(100, 116, 139, 0.28)',
+      pillText: '#1e293b',
+      minimapBg: 'rgba(232, 236, 242, 0.94)',
+      minimapBorder: 'rgba(100, 116, 139, 0.30)',
+      minimapEdge: 'rgba(100, 116, 139, 0.36)',
+      arrowFill: '#1e293b',
+    };
+  }
+
   initCanvasSize() {
     this.resize();
     window.addEventListener('resize', () => this.resize());
@@ -561,10 +627,11 @@ class GraphCanvas {
 
     // 5. Draw Connecting Line in Progress
     if (this.connectStartNode && this.connectCurrentPos) {
+      const p = this.getPalette();
       this.ctx.beginPath();
       this.ctx.moveTo(this.connectStartNode.position_x, this.connectStartNode.position_y);
       this.ctx.lineTo(this.connectCurrentPos.x, this.connectCurrentPos.y);
-      this.ctx.strokeStyle = '#00f0ff';
+      this.ctx.strokeStyle = p.accent;
       this.ctx.lineWidth = 2;
       this.ctx.setLineDash([6, 6]);
       this.ctx.stroke();
@@ -585,6 +652,7 @@ class GraphCanvas {
   }
 
   drawGrid(screenW, screenH) {
+    const p = this.getPalette();
     const gridSize = 40;
     const majorGrid = 160;
     const minX = -this.panX / this.scale;
@@ -594,7 +662,7 @@ class GraphCanvas {
 
     // Minor grid lines
     this.ctx.beginPath();
-    this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.035)';
+    this.ctx.strokeStyle = p.gridMinor;
     this.ctx.lineWidth = 1;
 
     for (let x = Math.floor(minX / gridSize) * gridSize; x <= maxX; x += gridSize) {
@@ -609,7 +677,7 @@ class GraphCanvas {
 
     // Major grid lines & Crosshairs
     this.ctx.beginPath();
-    this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.08)';
+    this.ctx.strokeStyle = p.gridMajor;
     this.ctx.lineWidth = 1.2;
     for (let x = Math.floor(minX / majorGrid) * majorGrid; x <= maxX; x += majorGrid) {
       this.ctx.moveTo(x, minY);
@@ -622,7 +690,7 @@ class GraphCanvas {
     this.ctx.stroke();
 
     // Major Intersection Crosshairs (+)
-    this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.25)';
+    this.ctx.strokeStyle = p.crosshair;
     this.ctx.lineWidth = 1;
     const cSize = 4;
     for (let x = Math.floor(minX / majorGrid) * majorGrid; x <= maxX; x += majorGrid) {
@@ -638,17 +706,18 @@ class GraphCanvas {
   }
 
   drawTacticalCoordinates(screenW, screenH) {
+    const p = this.getPalette();
     const minX = -this.panX / this.scale;
     const minY = -this.panY / this.scale;
 
     this.ctx.save();
     this.ctx.font = '9px "JetBrains Mono", monospace';
-    this.ctx.fillStyle = 'rgba(0, 240, 255, 0.35)';
+    this.ctx.fillStyle = p.coordPrimary;
     this.ctx.textAlign = 'left';
     this.ctx.textBaseline = 'top';
-    this.ctx.fillText('GRID SEC-07A // SECTOR VECTOR MESH // PROJ: EPSG:3857', minX + 16, minY + 16);
-    this.ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
-    this.ctx.fillText('LAT: 33°49\'12.4"N // LON: 118°14\'08.2"W // ELEV: +14.2M MSL', minX + 16, minY + 30);
+    this.ctx.fillText('GRID SEC-07A // TOPOLOGY MESH', minX + 16, minY + 58);
+    this.ctx.fillStyle = p.coordMuted;
+    this.ctx.fillText('PROJ: EPSG:3857', minX + 16, minY + 71);
     this.ctx.restore();
   }
 
@@ -681,6 +750,7 @@ class GraphCanvas {
   }
 
   drawFovCones() {
+    const p = this.getPalette();
     const now = Date.now();
     const isTargetLocked = this.targetState && this.targetState !== 'UNSELECTED';
     for (const node of this.nodes) {
@@ -729,13 +799,13 @@ class GraphCanvas {
         node.position_x, node.position_y, coneLen
       );
       if (isActive) {
-        grad.addColorStop(0, 'rgba(0, 240, 255, 0.35)');
+        grad.addColorStop(0, p.accentSoft);
         grad.addColorStop(0.7, 'rgba(16, 185, 129, 0.12)');
-        grad.addColorStop(1, 'rgba(0, 240, 255, 0)');
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
       } else {
-        grad.addColorStop(0, 'rgba(245, 158, 11, 0.35)');
-        grad.addColorStop(0.7, 'rgba(245, 158, 11, 0.1)');
-        grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        grad.addColorStop(0, 'rgba(217, 119, 6, 0.28)');
+        grad.addColorStop(0.7, 'rgba(217, 119, 6, 0.08)');
+        grad.addColorStop(1, 'rgba(217, 119, 6, 0)');
       }
 
       this.ctx.fillStyle = grad;
@@ -744,7 +814,7 @@ class GraphCanvas {
       // Outer dashed arc
       this.ctx.beginPath();
       this.ctx.arc(node.position_x, node.position_y, coneLen, startAngle, endAngle);
-      this.ctx.strokeStyle = isActive ? 'rgba(0, 240, 255, 0.5)' : 'rgba(245, 158, 11, 0.5)';
+      this.ctx.strokeStyle = isActive ? p.accentLine : 'rgba(217, 119, 6, 0.5)';
       this.ctx.lineWidth = 1.5;
       this.ctx.setLineDash([4, 4]);
       this.ctx.stroke();
@@ -773,6 +843,7 @@ class GraphCanvas {
     const isSearchingTgt = this.isSearchingNode(tgt.camera_id);
     const isHotEdge = (isActiveTargetSrc || isActiveTargetTgt) && (isSearchingSrc || isSearchingTgt || isActiveTargetSrc || isActiveTargetTgt);
 
+    const p = this.getPalette();
     this.ctx.save();
 
     // 1. Base Edge Line
@@ -780,19 +851,17 @@ class GraphCanvas {
     this.ctx.moveTo(src.position_x, src.position_y);
     this.ctx.lineTo(tgt.position_x, tgt.position_y);
 
-    let color = '#00f0ff'; // Cyan default
-    if (edge.edge_type === 'overlap') color = '#10b981'; // Green
-    if (edge.edge_type === 'travel') color = '#f59e0b';  // Amber
-    if (!edge.enabled) color = '#475569';
+    let color = p.accent;
+    if (edge.edge_type === 'overlap') color = p.success;
+    if (edge.edge_type === 'travel') color = p.warning;
+    if (!edge.enabled) color = p.muted;
 
     if (isHotEdge) {
-      color = '#00f0ff';
-      this.ctx.shadowColor = '#00f0ff';
-      this.ctx.shadowBlur = 10;
+      color = p.accent;
     }
 
-    this.ctx.strokeStyle = isSelected ? '#ffffff' : color;
-    this.ctx.lineWidth = isSelected ? 4 : (isHotEdge ? 3 : 2);
+    this.ctx.strokeStyle = isSelected ? p.nodeBorderSelected : color;
+    this.ctx.lineWidth = isSelected ? 3.5 : (isHotEdge ? 2.5 : 2);
 
     if (edge.edge_type === 'travel') {
       this.ctx.setLineDash([6, 6]);
@@ -802,23 +871,21 @@ class GraphCanvas {
 
     this.ctx.stroke();
 
-    // 2. Animated Energy Particles along Hot / Searching Transit Edges
+    // 2. Animated Flow Particles along Hot / Searching Transit Edges
     if (isHotEdge || isSelected) {
       const now = Date.now();
       const numParticles = 3;
       const dx = tgt.position_x - src.position_x;
       const dy = tgt.position_y - src.position_y;
 
-      for (let p = 0; p < numParticles; p++) {
-        const t = ((now / 1400) + (p / numParticles)) % 1.0;
+      for (let i = 0; i < numParticles; i++) {
+        const t = ((now / 1400) + (i / numParticles)) % 1.0;
         const px = src.position_x + dx * t;
         const py = src.position_y + dy * t;
 
         this.ctx.beginPath();
         this.ctx.arc(px, py, 3.5, 0, Math.PI * 2);
-        this.ctx.fillStyle = isSearchingTgt || isSearchingSrc ? '#fef08a' : '#a5f3fc';
-        this.ctx.shadowColor = '#00f0ff';
-        this.ctx.shadowBlur = 8;
+        this.ctx.fillStyle = isSearchingTgt || isSearchingSrc ? p.warning : p.accent;
         this.ctx.fill();
       }
     }
@@ -832,27 +899,28 @@ class GraphCanvas {
     const midX = (src.position_x + tgt.position_x) / 2;
     const midY = (src.position_y + tgt.position_y) / 2;
     const transitSec = edge.expected_typical_transition_s || edge.expected_min_transition_s || (edge.edge_type === 'overlap' ? '0.5' : '4.5');
-    const badgeText = edge.edge_type === 'overlap' ? 'OVERLAP' : `⏱ ${transitSec}s`;
+    const badgeText = edge.edge_type === 'overlap' ? 'OVERLAP' : `${transitSec}s`;
 
-    this.ctx.font = '10px "JetBrains Mono", monospace';
+    this.ctx.font = '600 10px "JetBrains Mono", monospace';
     this.ctx.textAlign = 'center';
     this.ctx.textBaseline = 'middle';
-    const bW = this.ctx.measureText(badgeText).width + 12;
-    const bH = 16;
+    const bW = this.ctx.measureText(badgeText).width + 14;
+    const bH = 18;
 
-    this.ctx.fillStyle = 'rgba(10, 14, 22, 0.92)';
+    this.ctx.fillStyle = p.pillBg;
     this.ctx.fillRect(midX - bW / 2, midY - bH / 2, bW, bH);
-    this.ctx.strokeStyle = isHotEdge ? 'rgba(0, 240, 255, 0.6)' : 'rgba(255, 255, 255, 0.15)';
+    this.ctx.strokeStyle = isHotEdge ? p.accentLine : p.pillBorder;
     this.ctx.lineWidth = 1;
     this.ctx.strokeRect(midX - bW / 2, midY - bH / 2, bW, bH);
 
-    this.ctx.fillStyle = isHotEdge ? '#00f0ff' : '#94a3b8';
+    this.ctx.fillStyle = isHotEdge ? p.accent : p.pillText;
     this.ctx.fillText(badgeText, midX, midY);
 
     this.ctx.restore();
   }
 
   drawArrowOnEdge(src, tgt, reverse) {
+    const p = this.getPalette();
     const x1 = reverse ? tgt.position_x : src.position_x;
     const y1 = reverse ? tgt.position_y : src.position_y;
     const x2 = reverse ? src.position_x : tgt.position_x;
@@ -868,7 +936,7 @@ class GraphCanvas {
     this.ctx.lineTo(midX - arrowLen * Math.cos(angle - Math.PI / 6), midY - arrowLen * Math.sin(angle - Math.PI / 6));
     this.ctx.lineTo(midX - arrowLen * Math.cos(angle + Math.PI / 6), midY - arrowLen * Math.sin(angle + Math.PI / 6));
     this.ctx.closePath();
-    this.ctx.fillStyle = '#ffffff';
+    this.ctx.fillStyle = p.arrowFill;
     this.ctx.fill();
   }
 
@@ -889,28 +957,31 @@ class GraphCanvas {
       return; // Filtered out
     }
 
+    const p = this.getPalette();
     this.ctx.save();
 
     // 1. ACTIVE TARGET LOCK: Animated Concentric Sonar Rings & Precision Reticles
     if (isActiveTarget) {
       const tState = (this.targetState || 'TRACKING').toUpperCase();
-      let targetGlowColor = '#10b981'; // Surveillance Emerald default
-      if (tState === 'OCCLUDED') targetGlowColor = '#c084fc';
-      else if (tState === 'UNCERTAIN') targetGlowColor = '#f59e0b';
-      else if (tState === 'LOST' || tState === 'LOST_PERMANENTLY') targetGlowColor = '#ef4444';
-      else if (tState === 'LOCKED' || tState === 'ACQUIRING_REFERENCE') targetGlowColor = '#00f0ff';
+      let targetGlowColor = p.success;
+      if (tState === 'OCCLUDED') targetGlowColor = p.purple;
+      else if (tState === 'UNCERTAIN') targetGlowColor = p.warning;
+      else if (tState === 'LOST' || tState === 'LOST_PERMANENTLY') targetGlowColor = p.danger;
+      else if (tState === 'LOCKED' || tState === 'ACQUIRING_REFERENCE') targetGlowColor = p.accent;
 
       // 3-Tier Expanding Sonar Radar Rings
       for (let ring = 0; ring < 3; ring++) {
         const phase = ((now + ring * 500) % 1500) / 1500;
         const ringRadius = r + phase * 44;
-        const alpha = Math.max(0, (1 - phase) * 0.7);
+        const alpha = Math.max(0, (1 - phase) * 0.65);
 
         this.ctx.beginPath();
         this.ctx.arc(x, y, ringRadius, 0, Math.PI * 2);
-        this.ctx.strokeStyle = `rgba(0, 240, 255, ${alpha})`;
+        this.ctx.globalAlpha = alpha;
+        this.ctx.strokeStyle = targetGlowColor;
         this.ctx.lineWidth = 2;
         this.ctx.stroke();
+        this.ctx.globalAlpha = 1;
       }
 
       // Static Lock Ring
@@ -959,7 +1030,7 @@ class GraphCanvas {
       this.ctx.save();
       this.ctx.translate(x, y);
       this.ctx.rotate(rotAngle);
-      this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.5)';
+      this.ctx.strokeStyle = p.accentLine;
       this.ctx.lineWidth = 1.5;
       const tDist = r + 4;
       for (let a = 0; a < 4; a++) {
@@ -971,17 +1042,17 @@ class GraphCanvas {
       }
       this.ctx.restore();
 
-      // Floating Tactical Lock Telemetry Tag (Above Node)
-      const lockTag = `TARGET LOCKED // ${tState}`;
+      // Floating Lock Telemetry Tag (Above Node)
+      const lockTag = `TARGET LOCKED · ${tState}`;
       this.ctx.font = 'bold 9px "JetBrains Mono", monospace';
       this.ctx.textAlign = 'center';
       this.ctx.textBaseline = 'bottom';
-      const tagW = this.ctx.measureText(lockTag).width + 12;
-      this.ctx.fillStyle = 'rgba(10, 14, 22, 0.95)';
-      this.ctx.fillRect(x - tagW / 2, y - bPad - 16, tagW, 16);
+      const tagW = this.ctx.measureText(lockTag).width + 14;
+      this.ctx.fillStyle = p.pillBg;
+      this.ctx.fillRect(x - tagW / 2, y - bPad - 17, tagW, 17);
       this.ctx.strokeStyle = targetGlowColor;
-      this.ctx.lineWidth = 1;
-      this.ctx.strokeRect(x - tagW / 2, y - bPad - 16, tagW, 16);
+      this.ctx.lineWidth = 1.2;
+      this.ctx.strokeRect(x - tagW / 2, y - bPad - 17, tagW, 17);
       this.ctx.fillStyle = targetGlowColor;
       this.ctx.fillText(lockTag, x, y - bPad - 4);
 
@@ -989,140 +1060,156 @@ class GraphCanvas {
       // 1B. FOCUSED FEED (No Active Target Locked)
       this.ctx.beginPath();
       this.ctx.arc(x, y, r + 6, 0, Math.PI * 2);
-      this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.6)';
+      this.ctx.strokeStyle = p.accentLine;
       this.ctx.lineWidth = 2;
       this.ctx.stroke();
 
       // Clean Focused Camera Tag
-      const feedTag = 'ACTIVE FEED // STANDBY';
+      const feedTag = 'ACTIVE FEED · STANDBY';
       this.ctx.font = 'bold 8.5px "JetBrains Mono", monospace';
       this.ctx.textAlign = 'center';
       this.ctx.textBaseline = 'bottom';
-      const tagW = this.ctx.measureText(feedTag).width + 12;
-      this.ctx.fillStyle = 'rgba(10, 14, 22, 0.9)';
-      this.ctx.fillRect(x - tagW / 2, y - r - 20, tagW, 15);
-      this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.35)';
+      const tagW = this.ctx.measureText(feedTag).width + 14;
+      this.ctx.fillStyle = p.pillBg;
+      this.ctx.fillRect(x - tagW / 2, y - r - 21, tagW, 16);
+      this.ctx.strokeStyle = p.accentLine;
       this.ctx.lineWidth = 1;
-      this.ctx.strokeRect(x - tagW / 2, y - r - 20, tagW, 15);
-      this.ctx.fillStyle = '#00f0ff';
-      this.ctx.fillText(feedTag, x, y - r - 8);
+      this.ctx.strokeRect(x - tagW / 2, y - r - 21, tagW, 16);
+      this.ctx.fillStyle = p.accent;
+      this.ctx.fillText(feedTag, x, y - r - 9);
 
     } else if (isSearching) {
       // 2. SEARCHING / LOOKING CAMERAS: Animated Amber Radar Sweep Fan & Dashed Pulse
       const sweepAngle = (now / 700) % (Math.PI * 2);
 
-      // Rotating Radar Sector Fan
       this.ctx.save();
       this.ctx.beginPath();
       this.ctx.moveTo(x, y);
       this.ctx.arc(x, y, r + 24, sweepAngle, sweepAngle + 0.6);
       this.ctx.closePath();
-      this.ctx.fillStyle = 'rgba(245, 158, 11, 0.25)';
+      this.ctx.fillStyle = 'rgba(217, 119, 6, 0.22)';
       this.ctx.fill();
       this.ctx.restore();
 
-      // Pulsing Dashed Amber Ring
       const searchPulseR = r + 6 + ((now % 1200) / 1200) * 16;
       this.ctx.beginPath();
       this.ctx.arc(x, y, searchPulseR, 0, Math.PI * 2);
-      this.ctx.strokeStyle = 'rgba(245, 158, 11, 0.6)';
+      this.ctx.strokeStyle = p.warning;
       this.ctx.lineWidth = 2;
       this.ctx.setLineDash([4, 4]);
       this.ctx.stroke();
       this.ctx.setLineDash([]);
 
-      // Floating Tactical Search Badge (Above Node)
       const candScore = this.candidateScores[node.camera_id];
       const rad = (this.searchProgress && this.searchProgress.search_radius) ? this.searchProgress.search_radius : 1;
-      const searchTag = candScore != null ? `SEARCHING R=${rad} | Sim: ${candScore.toFixed(2)}` : `SEARCHING R=${rad}`;
+      const searchTag = candScore != null ? `SEARCHING R=${rad} · Sim ${candScore.toFixed(2)}` : `SEARCHING R=${rad}`;
 
       this.ctx.font = 'bold 9px "JetBrains Mono", monospace';
       this.ctx.textAlign = 'center';
       this.ctx.textBaseline = 'bottom';
-      const sTagW = this.ctx.measureText(searchTag).width + 12;
-      this.ctx.fillStyle = 'rgba(10, 14, 22, 0.95)';
-      this.ctx.fillRect(x - sTagW / 2, y - r - 22, sTagW, 16);
-      this.ctx.strokeStyle = '#f59e0b';
+      const sTagW = this.ctx.measureText(searchTag).width + 14;
+      this.ctx.fillStyle = p.pillBg;
+      this.ctx.fillRect(x - sTagW / 2, y - r - 23, sTagW, 17);
+      this.ctx.strokeStyle = p.warning;
       this.ctx.lineWidth = 1;
-      this.ctx.strokeRect(x - sTagW / 2, y - r - 22, sTagW, 16);
-      this.ctx.fillStyle = '#f59e0b';
+      this.ctx.strokeRect(x - sTagW / 2, y - r - 23, sTagW, 17);
+      this.ctx.fillStyle = p.warning;
       this.ctx.fillText(searchTag, x, y - r - 10);
     }
 
-    // 3. Node Main Body Background
+    // 3. Soft Neumorphic Node Elevation (top-left highlight + bottom-right shadow)
+    this.ctx.save();
     this.ctx.beginPath();
     this.ctx.arc(x, y, r, 0, Math.PI * 2);
-    this.ctx.fillStyle = isSelected ? '#1e293b' : (isActiveTarget ? '#09252a' : (isSearching ? '#271d0e' : '#0c1322'));
+    this.ctx.shadowColor = p.nodeShadowLight;
+    this.ctx.shadowOffsetX = -5;
+    this.ctx.shadowOffsetY = -5;
+    this.ctx.shadowBlur = 11;
+    this.ctx.fillStyle = p.nodeFill;
     this.ctx.fill();
+    this.ctx.restore();
 
-    let borderColor = '#00f0ff';
-    if (!node.enabled || status === 'offline') borderColor = '#475569';
-    if (isSearching) borderColor = '#f59e0b';
-    if (isActiveTarget) borderColor = '#10b981';
-    if (isSelected) borderColor = '#ffffff';
+    this.ctx.save();
+    this.ctx.beginPath();
+    this.ctx.arc(x, y, r, 0, Math.PI * 2);
+    this.ctx.shadowColor = p.nodeShadowDark;
+    this.ctx.shadowOffsetX = 5;
+    this.ctx.shadowOffsetY = 5;
+    this.ctx.shadowBlur = 12;
+    this.ctx.fillStyle = isSelected ? p.nodeFillSelected : (isActiveTarget ? p.nodeFillActive : (isSearching ? p.nodeFillSearch : p.nodeFill));
+    this.ctx.fill();
+    this.ctx.restore();
 
+    let borderColor = p.accent;
+    if (!node.enabled || status === 'offline') borderColor = p.muted;
+    if (isSearching) borderColor = p.warning;
+    if (isActiveTarget) borderColor = p.success;
+    if (isSelected) borderColor = p.nodeBorderSelected;
+
+    this.ctx.beginPath();
+    this.ctx.arc(x, y, r, 0, Math.PI * 2);
     this.ctx.strokeStyle = borderColor;
-    this.ctx.lineWidth = isSelected ? 3.5 : (isActiveTarget ? 3 : 2);
+    this.ctx.lineWidth = isSelected ? 3 : (isActiveTarget ? 2.5 : 2);
     this.ctx.stroke();
 
-    // 4. Center Camera Optic Icon / Reticle
+    // 4. Center Camera Optic Dot
     this.ctx.beginPath();
     this.ctx.arc(x, y, 8, 0, Math.PI * 2);
     this.ctx.fillStyle = borderColor;
     this.ctx.fill();
 
-    // Blinking Live Recording Dot in Center
     if (isActiveTarget || isSearching) {
       const blink = Math.floor(now / 500) % 2 === 0;
       if (blink) {
         this.ctx.beginPath();
         this.ctx.arc(x, y, 3, 0, Math.PI * 2);
-        this.ctx.fillStyle = isActiveTarget ? '#ef4444' : '#fbbf24';
+        this.ctx.fillStyle = isActiveTarget ? p.danger : p.warning;
         this.ctx.fill();
       }
     }
 
     // 5. Label Badge Below Node
-    this.ctx.font = '11px "Inter", sans-serif';
+    this.ctx.font = '600 11px "Inter", sans-serif';
     this.ctx.textAlign = 'center';
     this.ctx.textBaseline = 'top';
 
     const text = node.name || node.camera_id;
     const tw = this.ctx.measureText(text).width;
 
-    this.ctx.fillStyle = 'rgba(10, 14, 22, 0.95)';
-    this.ctx.fillRect(x - tw / 2 - 8, y + r + 7, tw + 16, 20);
-    this.ctx.strokeStyle = isSelected ? '#ffffff' : (isActiveTarget ? 'rgba(16, 185, 129, 0.6)' : (isSearching ? 'rgba(245, 158, 11, 0.6)' : 'rgba(255, 255, 255, 0.12)'));
+    this.ctx.fillStyle = p.pillBg;
+    this.ctx.fillRect(x - tw / 2 - 9, y + r + 8, tw + 18, 21);
+    this.ctx.strokeStyle = isSelected ? p.nodeBorderSelected : (isActiveTarget ? p.success : (isSearching ? p.warning : p.pillBorder));
     this.ctx.lineWidth = 1;
-    this.ctx.strokeRect(x - tw / 2 - 8, y + r + 7, tw + 16, 20);
+    this.ctx.strokeRect(x - tw / 2 - 9, y + r + 8, tw + 18, 21);
 
-    this.ctx.fillStyle = isSelected ? '#ffffff' : (isActiveTarget ? '#4edea3' : (isSearching ? '#fcd34d' : '#e2e8f0'));
-    this.ctx.fillText(text, x, y + r + 11);
+    this.ctx.fillStyle = isActiveTarget ? p.success : (isSearching ? p.warning : p.pillText);
+    this.ctx.fillText(text, x, y + r + 12);
 
     this.ctx.restore();
   }
 
   drawMinimap(screenW, screenH) {
+    const p = this.getPalette();
     const mapW = 160;
     const mapH = 100;
     const mapX = screenW - mapW - 14;
-    const mapY = screenH - mapH - 14;
+    const mapY = screenH - mapH - 42;
 
     this.ctx.save();
 
     // Background & Frame
-    this.ctx.fillStyle = 'rgba(8, 12, 20, 0.88)';
+    this.ctx.fillStyle = p.minimapBg;
     this.ctx.fillRect(mapX, mapY, mapW, mapH);
-    this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.25)';
+    this.ctx.strokeStyle = p.minimapBorder;
     this.ctx.lineWidth = 1;
     this.ctx.strokeRect(mapX, mapY, mapW, mapH);
 
     // Title
     this.ctx.font = 'bold 8px "JetBrains Mono", monospace';
-    this.ctx.fillStyle = 'rgba(0, 240, 255, 0.6)';
+    this.ctx.fillStyle = p.coordPrimary;
     this.ctx.textAlign = 'left';
     this.ctx.textBaseline = 'top';
-    this.ctx.fillText('RADAR MINIMAP // SEC-07', mapX + 8, mapY + 6);
+    this.ctx.fillText('MINIMAP · SEC-07', mapX + 8, mapY + 6);
 
     // Find bounding box of all nodes
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -1144,7 +1231,7 @@ class GraphCanvas {
 
     // Mini Edges
     this.ctx.beginPath();
-    this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.2)';
+    this.ctx.strokeStyle = p.minimapEdge;
     this.ctx.lineWidth = 1;
     for (const edge of this.edges) {
       const srcId = edge.source_camera_id || edge.source;
@@ -1168,15 +1255,14 @@ class GraphCanvas {
 
       this.ctx.beginPath();
       this.ctx.arc(nx, ny, isAct ? 4 : 2.5, 0, Math.PI * 2);
-      this.ctx.fillStyle = isAct ? '#00f0ff' : (isSrch ? '#f59e0b' : '#64748b');
+      this.ctx.fillStyle = isAct ? p.accent : (isSrch ? p.warning : p.muted);
       this.ctx.fill();
 
       if (isAct) {
-        // Active node ping in minimap
         const mPing = ((now % 1000) / 1000) * 8;
         this.ctx.beginPath();
         this.ctx.arc(nx, ny, mPing, 0, Math.PI * 2);
-        this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.5)';
+        this.ctx.strokeStyle = p.accentLine;
         this.ctx.stroke();
       }
     }
@@ -1192,7 +1278,7 @@ class GraphCanvas {
     const vpMapW = vpWorldW * mScale;
     const vpMapH = vpWorldH * mScale;
 
-    this.ctx.strokeStyle = 'rgba(0, 240, 255, 0.5)';
+    this.ctx.strokeStyle = p.accentLine;
     this.ctx.lineWidth = 1;
     this.ctx.strokeRect(vpMapX, vpMapY, vpMapW, vpMapH);
 

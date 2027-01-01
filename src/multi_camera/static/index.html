@@ -3,356 +3,420 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Argus // AI Multi-Camera Surveillance Operations Center</title>
+  <title>Argus — Multi-Camera Surveillance Operations Center</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="css/style.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('argus-theme');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch (e) {}
+    })();
+  </script>
 </head>
-<body class="theme-dark">
+<body class="theme-light">
+  <script>
+    (function () {
+      var t = document.documentElement.dataset.theme;
+      if (t === 'dark') {
+        document.body.classList.remove('theme-light');
+        document.body.classList.add('theme-dark');
+      }
+    })();
+  </script>
   <div id="app" class="app-container">
 
-
-    
     <!-- Settings Overlay -->
-    <div id="settings-overlay" class="overlay" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1000; align-items: center; justify-content: center;">
-      <div class="handoff-modal" style="background: var(--bg-panel); padding: 20px; border-radius: 8px; border: 1px solid var(--border-color); width: 600px; max-width: 90%;">
-        <h3 style="margin-top: 0; color: var(--cyan-bright);">Advanced Settings</h3>
+    <div id="settings-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title modal-title-accent">Advanced Settings</h3>
+            <span class="modal-subtitle">Hardware-adaptive model selection &amp; search thresholds</span>
+          </div>
+        </div>
         <form id="form-settings" class="topo-form">
-            <div id="settings-hw-banner" style="padding: 8px 10px; margin-bottom: 12px; border-radius: 6px; background: rgba(0, 242, 254, 0.08); border: 1px solid rgba(0, 242, 254, 0.25); font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #e2e8f0; line-height: 1.45;">
-                Detecting compute hardware profile...
-            </div>
-            <div class="form-row">
-                <label>ReID Extraction Model</label>
-                <select id="settings-reid-model" class="w-100" style="padding: 8px; margin-top: 5px; background: rgba(0,0,0,0.5); color: #fff; border: 1px solid var(--border-color);">
-                  <option value="">Loading...</option>
-                </select>
-                <div id="settings-reid-descriptions" style="font-size: 11px; color: #a1a1aa; margin-top: 8px; line-height: 1.45;">
-                </div>
-                <p style="font-size: 11px; color: var(--amber-glow); margin-top: 6px; line-height: 1.4;">
-                  <em>Note: Changing this clears the active target. If FPS drops severely (&lt; 10 FPS), Argus rolls back to the previous model automatically.</em>
-                </p>
-            </div>
-            <div class="form-row">
-                <label>Max Search Radius</label>
-                <input type="number" id="set-max-radius" min="1" max="5">
-            </div>
-            <div class="form-row">
-                <label>Total Recovery Timeout (s)</label>
-                <input type="number" id="set-recovery-timeout" min="10" max="600" step="10">
-            </div>
-            <div class="form-row">
-                <label>ReID Match Threshold</label>
-                <input type="number" id="set-match-threshold" min="0.1" max="1.0" step="0.05">
-            </div>
-            <div class="form-row">
-                <label>Tracking Buffer (frames)</label>
-                <input type="number" id="set-track-buffer" min="10" max="300" step="10">
-            </div>
-            <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 20px;">
-                <button type="button" id="btn-settings-cancel" class="btn btn-secondary">Cancel</button>
-                <button type="submit" class="btn btn-primary">Save Changes</button>
-            </div>
+          <div id="settings-hw-banner" class="neu-callout neu-callout-mono">
+            Detecting compute hardware profile...
+          </div>
+          <div class="form-row">
+            <label for="settings-reid-model">ReID Extraction Model</label>
+            <select id="settings-reid-model" class="w-100">
+              <option value="">Loading...</option>
+            </select>
+            <div id="settings-reid-descriptions" class="form-helper-text"></div>
+            <p class="form-note-warn">
+              <em>Changing this clears the active target. If FPS drops severely (&lt; 10 FPS), Argus rolls back to the previous model automatically.</em>
+            </p>
+          </div>
+          <div class="form-row">
+            <label for="set-max-radius">Max Search Radius</label>
+            <input type="number" id="set-max-radius" min="1" max="5">
+          </div>
+          <div class="form-row">
+            <label for="set-recovery-timeout">Total Recovery Timeout (s)</label>
+            <input type="number" id="set-recovery-timeout" min="10" max="600" step="10">
+          </div>
+          <div class="form-row">
+            <label for="set-match-threshold">ReID Match Threshold</label>
+            <input type="number" id="set-match-threshold" min="0.1" max="1.0" step="0.05">
+          </div>
+          <div class="form-row">
+            <label for="set-track-buffer">Tracking Buffer (frames)</label>
+            <input type="number" id="set-track-buffer" min="10" max="300" step="10">
+          </div>
+          <div class="modal-footer">
+            <button type="button" id="btn-settings-cancel" class="btn btn-secondary">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Changes</button>
+          </div>
         </form>
       </div>
     </div>
 
     <!-- Interactive Operator Field Guide & Shortcuts Overlay -->
-    <div id="shortcuts-overlay" class="overlay" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.85); z-index: 1000; align-items: center; justify-content: center;">
-      <div class="handoff-modal" style="background: var(--bg-panel); padding: 24px; border-radius: 10px; border: 1px solid var(--border-color); width: 740px; max-width: 95%; max-height: 85vh; overflow-y: auto; box-shadow: 0 10px 40px rgba(0,0,0,0.8);">
-        <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-subtle); padding-bottom: 12px; margin-bottom: 16px;">
+    <div id="shortcuts-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog modal-wide">
+        <div class="modal-header">
           <div>
-            <h3 style="margin: 0; color: var(--cyan-bright); font-size: 16px; font-weight: 700; letter-spacing: 0.5px;">ARGUS // OPERATOR FIELD MANUAL & SYSTEM CONTROLS</h3>
-            <span style="font-size: 11px; color: var(--text-muted); font-family: var(--font-mono);">Comprehensive operational guide for multi-camera forensic tracking</span>
+            <h3 class="modal-title modal-title-accent">Operator Field Manual &amp; System Controls</h3>
+            <span class="modal-subtitle mono-font">Multi-camera forensic tracking workflow, mouse controls, and shortcuts</span>
           </div>
-          <button type="button" id="btn-shortcuts-close-top" class="btn btn-secondary btn-xs" style="padding: 3px 8px;">✕</button>
+          <button type="button" id="btn-shortcuts-close-top" class="btn btn-secondary btn-icon-close" aria-label="Close manual">&times;</button>
         </div>
 
-        <!-- Section 1: Workflow -->
-        <div style="margin-bottom: 20px; background: rgba(0, 242, 254, 0.04); border: 1px solid rgba(0, 242, 254, 0.2); border-radius: 6px; padding: 12px 16px;">
-          <h4 style="margin: 0 0 8px 0; color: var(--cyan-bright); font-size: 13px; display: flex; align-items: center; gap: 6px;">
-            <span>🎯</span> Core Surveillance Tracking Workflow
-          </h4>
-          <ol style="margin: 0; padding-left: 20px; font-size: 12px; color: #cbd5e1; line-height: 1.6;">
+        <div class="neu-callout">
+          <h4 class="modal-section-title">Core Surveillance Tracking Workflow</h4>
+          <ol class="neu-callout-list">
             <li><strong>Acquire Feeds:</strong> Use <em>Live</em> for webcams or click <em>Load Videos</em> to auto-load camera folders.</li>
             <li><strong>Lock Focus:</strong> <strong>Left-Click</strong> on any detected person bounding box to lock target and seed appearance gallery.</li>
-            <li><strong>Capture Viewpoints:</strong> When target turns or changes lighting, press <kbd style="background:#1e293b;padding:1px 5px;border-radius:3px;border:1px solid #475569;">A</kbd> to add angle crops. (2–4 diverse angles ensure superior cross-camera matching).</li>
-            <li><strong>Autonomous Recovery:</strong> When the target leaves the camera, Argus automatically expands search radius (R=1 &rarr; R=2) across adjacent cameras in the network graph.</li>
-            <li><strong>Target Correction:</strong> If tracking latches onto a bystander in dense crowds, simply <strong>Left-Click</strong> the actual target to correct it, or press <kbd style="background:#1e293b;padding:1px 5px;border-radius:3px;border:1px solid #475569;">Ctrl+Z</kbd> to undo.</li>
+            <li><strong>Capture Viewpoints:</strong> When target turns or changes lighting, press <kbd class="neu-kbd">A</kbd> to add angle crops (2–4 diverse angles improve cross-camera matching).</li>
+            <li><strong>Autonomous Recovery:</strong> When the target leaves a camera, Argus expands search radius (R=1 &rarr; R=2) across adjacent cameras in the topology graph.</li>
+            <li><strong>Target Correction:</strong> If tracking latches onto a bystander in dense crowds, <strong>Left-Click</strong> the actual target or press <kbd class="neu-kbd">Ctrl+Z</kbd> to undo.</li>
           </ol>
         </div>
 
-        <!-- Section 2: Mouse Controls -->
-        <div style="margin-bottom: 20px;">
-          <h4 style="margin: 0 0 8px 0; color: #fff; font-size: 13px; display: flex; align-items: center; gap: 6px;">
-            <span>🖱️</span> Mouse Controls Reference
-          </h4>
-          <table style="width: 100%; border-collapse: collapse; font-size: 12px; color: #cbd5e1;">
-            <thead>
-              <tr style="background: rgba(0,0,0,0.4); text-align: left; border-bottom: 1px solid var(--border-subtle);">
-                <th style="padding: 6px 10px;">Action</th>
-                <th style="padding: 6px 10px;">Target Surface</th>
-                <th style="padding: 6px 10px;">System Response</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><strong style="color:#00f2fe;">Left-Click</strong></td>
-                <td style="padding: 6px 10px;">Person Bounding Box</td>
-                <td style="padding: 6px 10px;">Locks target (or corrects existing tracking focus).</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><strong style="color:#f59e0b;">Shift + Left-Click</strong></td>
-                <td style="padding: 6px 10px;">Person Bounding Box</td>
-                <td style="padding: 6px 10px;">Starts a <em>NEW</em> focus investigation (resets previous target & gallery).</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><strong style="color:#94a3b8;">Left-Click</strong></td>
-                <td style="padding: 6px 10px;">Camera Header / Empty Tile</td>
-                <td style="padding: 6px 10px;">Focuses that camera as active without altering target focus.</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><strong style="color:#10b981;">Timeline Drag</strong></td>
-                <td style="padding: 6px 10px;">Playback Scrubber</td>
-                <td style="padding: 6px 10px;">Seeks synchronized video time across all loaded cameras.</td>
-              </tr>
-              <tr>
-                <td style="padding: 6px 10px;"><strong style="color:#a855f7;">Canvas Drag / Scroll</strong></td>
-                <td style="padding: 6px 10px;">Topology Map</td>
-                <td style="padding: 6px 10px;">Pans network graph, draws transitions between cameras, and zooms.</td>
-              </tr>
-            </tbody>
-          </table>
+        <div>
+          <h4 class="modal-section-title">Mouse Controls</h4>
+          <div class="table-scroll">
+            <table class="neu-table">
+              <thead>
+                <tr>
+                  <th>Action</th>
+                  <th>Target Surface</th>
+                  <th>System Response</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong class="text-cyan">Left-Click</strong></td>
+                  <td>Person Bounding Box</td>
+                  <td>Locks target (or corrects existing tracking focus).</td>
+                </tr>
+                <tr>
+                  <td><strong class="text-amber">Shift + Left-Click</strong></td>
+                  <td>Person Bounding Box</td>
+                  <td>Starts a <em>new</em> focus investigation (resets previous target &amp; gallery).</td>
+                </tr>
+                <tr>
+                  <td><strong>Left-Click</strong></td>
+                  <td>Camera Header / Empty Tile</td>
+                  <td>Focuses that camera as active without altering target focus.</td>
+                </tr>
+                <tr>
+                  <td><strong class="text-emerald">Timeline Drag</strong></td>
+                  <td>Playback Scrubber</td>
+                  <td>Seeks synchronized video time across all loaded cameras.</td>
+                </tr>
+                <tr>
+                  <td><strong>Canvas Drag / Scroll</strong></td>
+                  <td>Topology Map</td>
+                  <td>Pans network graph, draws transitions between cameras, and zooms.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
-        <!-- Section 3: Keyboard Shortcuts -->
-        <div style="margin-bottom: 20px;">
-          <h4 style="margin: 0 0 8px 0; color: #fff; font-size: 13px; display: flex; align-items: center; gap: 6px;">
-            <span>⌨️</span> Keyboard Shortcuts Reference
-          </h4>
-          <table style="width: 100%; border-collapse: collapse; font-size: 12px; color: #cbd5e1;">
-            <thead>
-              <tr style="background: rgba(0,0,0,0.4); text-align: left; border-bottom: 1px solid var(--border-subtle);">
-                <th style="padding: 6px 10px;">Key</th>
-                <th style="padding: 6px 10px;">Name</th>
-                <th style="padding: 6px 10px;">Description</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">A</kbd></td>
-                <td style="padding: 6px 10px; color:#00f2fe; font-weight:600;">Add Angle</td>
-                <td style="padding: 6px 10px;">Capture current appearance crop to trusted gallery.</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">C</kbd></td>
-                <td style="padding: 6px 10px; color:#f43f5e; font-weight:600;">Clear Target</td>
-                <td style="padding: 6px 10px;">Deselect focus target and reset search state to idle.</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">Space</kbd></td>
-                <td style="padding: 6px 10px; color:#10b981; font-weight:600;">Play / Pause</td>
-                <td style="padding: 6px 10px;">Toggle synchronized multi-camera video playback.</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">Ctrl+Z</kbd></td>
-                <td style="padding: 6px 10px; color:#f59e0b; font-weight:600;">Undo</td>
-                <td style="padding: 6px 10px;">Revert last target selection or gallery angle modification.</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">Ctrl+Y</kbd></td>
-                <td style="padding: 6px 10px; color:#f59e0b; font-weight:600;">Redo</td>
-                <td style="padding: 6px 10px;">Redo previously reverted target or gallery action.</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">N</kbd></td>
-                <td style="padding: 6px 10px; font-weight:600;">Add Note</td>
-                <td style="padding: 6px 10px;">Add forensic case annotation anchored to current camera & time.</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">S</kbd></td>
-                <td style="padding: 6px 10px; font-weight:600;">Settings</td>
-                <td style="padding: 6px 10px;">Open Advanced Settings (ReID model, search radius, thresholds).</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">R</kbd></td>
-                <td style="padding: 6px 10px; font-weight:600;">Restart Feeds</td>
-                <td style="padding: 6px 10px;">Reconnect and refresh all active video feeds.</td>
-              </tr>
-              <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">?</kbd></td>
-                <td style="padding: 6px 10px; font-weight:600;">Operator Guide</td>
-                <td style="padding: 6px 10px;">Toggle this interactive manual & control sheet.</td>
-              </tr>
-              <tr>
-                <td style="padding: 6px 10px;"><kbd style="background:#1e293b;padding:2px 6px;border-radius:4px;border:1px solid #475569;font-weight:bold;">Q</kbd></td>
-                <td style="padding: 6px 10px; color:#f43f5e; font-weight:600;">Safe Shutdown</td>
-                <td style="padding: 6px 10px;">Cleanly terminate workers, save database, and quit server.</td>
-              </tr>
-            </tbody>
-          </table>
+        <div>
+          <h4 class="modal-section-title">Keyboard Shortcuts</h4>
+          <div class="table-scroll">
+            <table class="neu-table">
+              <thead>
+                <tr>
+                  <th>Key</th>
+                  <th>Action</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><kbd class="neu-kbd">A</kbd></td>
+                  <td class="text-cyan"><strong>Add Angle</strong></td>
+                  <td>Capture current appearance crop to trusted gallery.</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">C</kbd></td>
+                  <td class="text-danger"><strong>Clear Target</strong></td>
+                  <td>Deselect focus target and reset search state to idle.</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">Space</kbd></td>
+                  <td class="text-emerald"><strong>Play / Pause</strong></td>
+                  <td>Toggle synchronized multi-camera video playback.</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">Ctrl+Z</kbd></td>
+                  <td class="text-amber"><strong>Undo</strong></td>
+                  <td>Revert last target selection or gallery angle modification.</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">Ctrl+Y</kbd></td>
+                  <td class="text-amber"><strong>Redo</strong></td>
+                  <td>Redo previously reverted target or gallery action.</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">N</kbd></td>
+                  <td><strong>Add Note</strong></td>
+                  <td>Add forensic case annotation anchored to current camera &amp; time.</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">S</kbd></td>
+                  <td><strong>Settings</strong></td>
+                  <td>Open Advanced Settings (ReID model, search radius, thresholds).</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">R</kbd></td>
+                  <td><strong>Restart Feeds</strong></td>
+                  <td>Reconnect and refresh all active video feeds.</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">?</kbd></td>
+                  <td><strong>Operator Guide</strong></td>
+                  <td>Toggle this interactive manual &amp; control sheet.</td>
+                </tr>
+                <tr>
+                  <td><kbd class="neu-kbd">Q</kbd></td>
+                  <td class="text-danger"><strong>Safe Shutdown</strong></td>
+                  <td>Cleanly terminate workers, save database, and quit server.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
-        <div style="display: flex; justify-content: flex-end;">
+        <div class="modal-footer">
           <button type="button" id="btn-shortcuts-close" class="btn btn-primary">Close Manual</button>
         </div>
       </div>
     </div>
 
     <!-- Bulk Import RTSP Modal -->
-    <div id="bulk-import-overlay" class="overlay" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1000; align-items: center; justify-content: center;">
-      <div class="handoff-modal" style="background: var(--bg-panel); padding: 20px; border-radius: 8px; border: 1px solid var(--border-color); width: 600px; max-width: 90%;">
-        <h3 style="margin-top: 0;">Bulk Import RTSP Cameras</h3>
-        <p>Format: <code>rtsp://url, Display Name</code> (one per line)</p>
-        <textarea id="bulk-import-data" rows="10" style="width: 100%; background: var(--bg-dark); color: #fff; border: 1px solid var(--border-color); padding: 10px; font-family: monospace;" placeholder="rtsp://10.0.0.1/stream1, Entrance\nrtsp://10.0.0.2/stream2, Corridor A"></textarea>
-        <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 15px;">
+    <div id="bulk-import-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title modal-title-accent">Bulk Import RTSP Cameras</h3>
+            <span class="modal-subtitle">Format: <code>rtsp://url, Display Name</code> (one per line)</span>
+          </div>
+        </div>
+        <textarea id="bulk-import-data" class="neu-textarea" rows="9" placeholder="rtsp://10.0.0.1/stream1, Entrance&#10;rtsp://10.0.0.2/stream2, Corridor A"></textarea>
+        <div class="modal-footer">
           <button id="btn-bulk-import-cancel" class="btn btn-secondary">Cancel</button>
           <button id="btn-bulk-import-submit" class="btn btn-primary">Import Cameras</button>
         </div>
       </div>
     </div>
 
-    
-    
     <!-- Case Management Overlay -->
-    <div id="case-overlay" class="overlay" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1200; align-items: center; justify-content: center;">
-      <div class="handoff-modal" style="background: var(--bg-panel); padding: 20px; border-radius: 8px; border: 1px solid var(--border-color); width: 600px; max-width: 90%;">
-        <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); padding-bottom: 10px; margin-bottom: 15px;">
-            <h3 style="margin: 0; color: var(--cyan-bright);">Case Management</h3>
-            <button id="btn-case-close" class="btn btn-secondary" style="padding: 4px 8px;">✕</button>
-        </div>
-        
-        <!-- Case List -->
-        <div id="case-list-container" style="max-height: 200px; overflow-y: auto; margin-bottom: 15px;">
-            <table style="width: 100%; border-collapse: collapse; color: var(--text-main); font-size: 14px;">
-                <thead>
-                    <tr style="border-bottom: 1px solid var(--border-color); text-align: left;">
-                        <th style="padding: 8px;">Case ID</th>
-                        <th style="padding: 8px;">Status</th>
-                        <th style="padding: 8px;">Date</th>
-                        <th style="padding: 8px;">Actions</th>
-                    </tr>
-                </thead>
-                <tbody id="case-table-body">
-                    <!-- Dynamic rows -->
-                </tbody>
-            </table>
+    <div id="case-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog">
+        <div class="modal-header">
+          <h3 class="modal-title modal-title-accent">Case Management</h3>
+          <button id="btn-case-close" class="btn btn-secondary btn-icon-close" aria-label="Close cases">&times;</button>
         </div>
 
-        <!-- Export UI Container -->
-        <div id="export-container" style="display: none; flex-direction: column; gap: 10px; margin-bottom: 15px; padding: 10px; background: var(--bg-dark); border-radius: 4px; border: 1px solid var(--border-color);">
-            <div style="display: flex; justify-content: space-between;">
-                <span id="export-status" style="font-size: 12px; color: var(--text-main);">Starting export...</span>
-            </div>
-            <div style="height: 4px; background: var(--bg-panel); border-radius: 2px; overflow: hidden;">
-                <div id="export-progress-bar" style="height: 100%; width: 0%; background: var(--cyan-bright); transition: width 0.3s;"></div>
-            </div>
-            <a id="export-download-link" href="#" style="display: none; font-size: 12px; color: var(--cyan-bright); text-decoration: none;">⬇️ Download Package</a>
+        <div id="case-list-container" class="table-scroll case-list-scroll">
+          <table class="neu-table">
+            <thead>
+              <tr>
+                <th>Case ID</th>
+                <th>Status</th>
+                <th>Date</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="case-table-body">
+              <!-- Dynamic rows -->
+            </tbody>
+          </table>
         </div>
 
-        <hr style="border: 0; border-top: 1px solid var(--border-color); margin: 15px 0;">
+        <div id="export-container" class="export-box">
+          <span id="export-status" class="export-status-text">Starting export...</span>
+          <div class="neu-progress-track">
+            <div id="export-progress-bar" class="neu-progress-fill"></div>
+          </div>
+          <a id="export-download-link" href="#" class="export-download-link">Download Evidence Package</a>
+        </div>
 
-        <!-- Create Case Form -->
-        <h4 style="margin: 0 0 10px 0; color: var(--text-main);">Create New Case</h4>
-        <div style="display: flex; gap: 10px; flex-direction: column;">
-            <input type="text" id="case-id-input" placeholder="Case ID (e.g., CASE-2026-001)" style="background: var(--bg-dark); color: #fff; border: 1px solid var(--border-color); padding: 8px; border-radius: 4px;">
-            <input type="text" id="case-operator-input" placeholder="Operator Name" style="background: var(--bg-dark); color: #fff; border: 1px solid var(--border-color); padding: 8px; border-radius: 4px;">
-            <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 10px;">
-                <button type="button" id="btn-case-create" class="btn btn-primary">Create & Open</button>
-            </div>
+        <hr class="modal-divider">
+
+        <h4 class="modal-section-title">Create New Case</h4>
+        <div class="topo-form">
+          <input type="text" id="case-id-input" class="neu-input" placeholder="Case ID (e.g., CASE-2026-001)">
+          <input type="text" id="case-operator-input" class="neu-input" placeholder="Operator Name">
+          <div class="modal-footer">
+            <button type="button" id="btn-case-create" class="btn btn-primary">Create &amp; Open</button>
+          </div>
         </div>
       </div>
     </div>
 
-
     <!-- Fast Scan Overlay -->
-    <div id="fast-scan-overlay" class="modal-overlay" style="display: none;">
-      <div class="modal-content" style="max-width: 400px; text-align: center;">
-        <h3>Fast Scan Active</h3>
-        <p>Processing footage at maximum throughput...</p>
-        
-        <div style="background: var(--bg-dark); border-radius: 4px; overflow: hidden; height: 20px; width: 100%; margin: 15px 0;">
-            <div id="fast-scan-progress-bar" style="background: var(--cyan-bright); height: 100%; width: 0%; transition: width 0.1s;"></div>
+    <div id="fast-scan-overlay" class="modal-overlay">
+      <div class="modal-content modal-narrow">
+        <h3 class="modal-title modal-title-accent" style="justify-content: center;">Fast Scan Active</h3>
+        <p class="modal-desc">Processing footage at maximum throughput...</p>
+
+        <div class="neu-progress-track neu-progress-track-lg">
+          <div id="fast-scan-progress-bar" class="neu-progress-fill"></div>
         </div>
-        
-        <div style="display: flex; justify-content: space-between; margin-bottom: 20px;">
+
+        <div class="fast-scan-stats">
           <div style="text-align: left;">
-            <div style="font-size: 12px; color: var(--text-muted);">Frames Processed</div>
-            <div id="fast-scan-frames" style="font-weight: bold;">0</div>
+            <div class="fast-scan-stat-label">Frames Processed</div>
+            <div id="fast-scan-frames" class="fast-scan-stat-val">0</div>
           </div>
           <div style="text-align: right;">
-            <div style="font-size: 12px; color: var(--text-muted);">Auto-Accepted</div>
-            <div id="fast-scan-accepted" style="font-weight: bold; color: var(--text-accent);">0</div>
+            <div class="fast-scan-stat-label">Auto-Accepted</div>
+            <div id="fast-scan-accepted" class="fast-scan-stat-val fast-scan-stat-val-accent">0</div>
           </div>
         </div>
-        
-        <button id="btn-stop-fast-scan" class="btn btn-danger" style="width: 100%;">Pause Scan</button>
+
+        <button id="btn-stop-fast-scan" class="btn btn-danger btn-block">Pause Scan</button>
       </div>
     </div>
 
     <!-- Annotation Overlay -->
-    <div id="annotation-overlay" class="overlay" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1100; align-items: center; justify-content: center;">
-      <div class="handoff-modal" style="background: var(--bg-panel); padding: 20px; border-radius: 8px; border: 1px solid var(--border-color); width: 500px; max-width: 90%;">
-        <h3 style="margin-top: 0; color: var(--cyan-bright);">Add Annotation</h3>
-        <p style="margin: 0 0 10px 0; color: var(--text-muted); font-size: 12px;">Anchored to <span id="anno-cam-id" style="color:var(--text-main); font-weight:bold;"></span> at <span id="anno-time-ms" style="color:var(--text-main); font-weight:bold;"></span>s</p>
-        <div style="margin-bottom: 8px;">
-          <select id="anno-type" style="padding: 4px 8px; background: var(--bg-dark); color: #fff; border: 1px solid var(--border-color); border-radius: 4px; font-size: 11px;">
+    <div id="annotation-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog" style="max-width: 480px;">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title modal-title-accent">Add Annotation</h3>
+            <span class="modal-subtitle">Anchored to <strong id="anno-cam-id"></strong> at <strong id="anno-time-ms"></strong>s</span>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="anno-type">Note Category</label>
+          <select id="anno-type">
             <option value="note">Observation Note</option>
             <option value="target_flag">Target Flag</option>
             <option value="security_alert">Security Alert</option>
           </select>
         </div>
-        <textarea id="anno-text-input" rows="4" style="width: 100%; background: var(--bg-dark); color: #fff; border: 1px solid var(--border-color); padding: 10px; border-radius: 4px; resize: vertical;" placeholder="Type observation note..."></textarea>
-        <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 15px;">
-            <button type="button" id="btn-anno-cancel" class="btn btn-secondary">Cancel</button>
-            <button type="button" id="btn-anno-save" class="btn btn-primary">Save Note</button>
+        <div class="form-row">
+          <label for="anno-text-input">Observation Details</label>
+          <textarea id="anno-text-input" class="neu-textarea" rows="4" placeholder="Type observation note..."></textarea>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btn-anno-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="button" id="btn-anno-save" class="btn btn-primary">Save Note</button>
         </div>
       </div>
     </div>
 
     <!-- Handoff Confirmation Overlay -->
-    <div id="handoff-overlay" class="overlay" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1000; align-items: center; justify-content: center;">
-      <div class="handoff-modal" style="background: var(--bg-panel); padding: 20px; border-radius: 8px; border: 1px solid var(--border-color); text-align: center; max-width: 400px; margin: auto;">
-        <h3 style="margin-top: 0; color: var(--amber-glow);">Uncertain Handoff Detected</h3>
-        <p>Target candidate found on <strong id="handoff-cam-id"></strong> with similarity <strong id="handoff-sim"></strong>.</p>
-        <p>Please confirm if this is the target.</p>
-        <div style="display: flex; gap: 10px; justify-content: center; margin-top: 20px;">
+    <div id="handoff-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog modal-narrow">
+        <h3 class="modal-title modal-title-warn" style="justify-content: center;">Uncertain Handoff Detected</h3>
+        <p class="modal-desc">Target candidate found on <strong id="handoff-cam-id"></strong> with similarity <strong id="handoff-sim"></strong>. Please confirm if this is the target.</p>
+        <div class="modal-footer modal-footer-center">
           <button id="btn-handoff-confirm" class="btn btn-primary">Confirm Match</button>
           <button id="btn-handoff-reject" class="btn btn-danger">Reject Match</button>
         </div>
       </div>
     </div>
 
-    <!-- Top Surveillance Command Header -->
+    <!-- Audit Log Overlay -->
+    <div id="audit-overlay" class="overlay">
+      <div class="handoff-modal modal-dialog modal-xl">
+        <div class="modal-header">
+          <h3 class="modal-title modal-title-accent">Full Audit Trail</h3>
+        </div>
+        <div id="audit-modal-log-container" class="neu-log-well audit-modal-log">
+          <div class="text-muted">Loading audit logs...</div>
+        </div>
+        <div class="modal-footer modal-footer-split">
+          <button type="button" id="btn-audit-clear" class="btn btn-outline-danger btn-sm">Clear Audit Trail</button>
+          <button type="button" id="btn-audit-close" class="btn btn-secondary">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Video Directory Loader Modal -->
+    <div id="video-dir-modal" class="overlay">
+      <div class="handoff-modal modal-dialog">
+        <div class="modal-header">
+          <h3 class="modal-title modal-title-accent">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+            </svg>
+            Auto-Load Multi-Camera Video Directory
+          </h3>
+          <button type="button" id="btn-video-dir-close" class="btn btn-secondary btn-icon-close" aria-label="Close modal">&times;</button>
+        </div>
+        <p class="modal-desc">
+          Specify a directory path containing recorded video files (<code>.mp4</code>, <code>.avi</code>, <code>.mkv</code>). Argus auto-discovers all cameras, generates graph transitions, and streams them simultaneously.
+        </p>
+        <div class="form-row">
+          <label for="video-dir-path-input">Directory Path</label>
+          <input type="text" id="video-dir-path-input" class="neu-input mono-font" placeholder="e.g. test_footage/EPFL campus" value="test_footage/EPFL campus">
+        </div>
+        <div class="form-row">
+          <label for="video-dir-transit-input">Typical Transit Time (s)</label>
+          <input type="number" id="video-dir-transit-input" class="neu-input mono-font" min="1" max="120" value="5">
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btn-video-dir-cancel" class="btn btn-secondary">Cancel</button>
+          <button type="button" id="btn-video-dir-submit" class="btn btn-primary">Load Directory</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Top Navigation Bar -->
     <header class="app-header">
-      <!-- Left: Brand & Mode Switch -->
       <div class="header-left">
         <div class="brand">
-          <div class="logo-icon">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <div class="logo-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <circle cx="12" cy="12" r="9"></circle>
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M12 3v3M12 18v3M3 12h3M18 12h3"></path>
             </svg>
           </div>
           <div class="brand-text">
-            <div class="brand-name">ARGUS <span class="brand-accent">SURVEILLANCE</span></div>
-            <div class="brand-sub">MULTI-CAMERA AI & PERSON RE-ID</div>
+            <div class="brand-name">ARGUS <span class="brand-accent">STUDIO</span></div>
+            <div class="brand-sub">MULTI-CAMERA AI &amp; RE-ID</div>
           </div>
         </div>
 
-        <div class="view-switch">
+        <nav class="view-switch" aria-label="Workspace views">
           <button id="btn-mode-matrix" class="mode-btn active" data-mode="matrix" title="Multi-Camera Live Video Matrix">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="3" width="7" height="7"></rect>
-              <rect x="14" y="3" width="7" height="7"></rect>
-              <rect x="14" y="14" width="7" height="7"></rect>
-              <rect x="3" y="14" width="7" height="7"></rect>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+              <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1"></rect>
             </svg>
             <span class="mode-text">Matrix</span>
           </button>
           <button id="btn-mode-topology" class="mode-btn" data-mode="topology" title="Camera Graph Topology Editor">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="6" cy="6" r="3"></circle>
               <circle cx="18" cy="6" r="3"></circle>
               <circle cx="18" cy="18" r="3"></circle>
@@ -364,10 +428,10 @@
             </svg>
             <span class="mode-text">Topology</span>
           </button>
-        </div>
+        </nav>
       </div>
 
-      <!-- Center Operations HUD Badges -->
+      <!-- Center Telemetry Chips -->
       <div class="header-hud">
         <div class="hud-chip">
           <span class="chip-label">CAM</span>
@@ -387,24 +451,54 @@
         </div>
       </div>
 
-      <!-- Right Controls & System Menu -->
+      <!-- Right Controls, Theme Switch & System Menu -->
       <div class="header-actions">
+        <button id="btn-theme-toggle" class="theme-toggle" type="button" role="switch" aria-checked="false" aria-label="Switch between light and dark theme" title="Switch Light / Dark theme">
+          <span class="theme-toggle-track">
+            <span class="theme-toggle-thumb"></span>
+            <svg class="icon-sun" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </span>
+          <span class="theme-toggle-label">Light</span>
+        </button>
+
         <button id="btn-add-sample-global" class="btn btn-primary btn-sm btn-action-tactical" title="Capture current angle to target gallery (Key: 'a')">
-          + Angle
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span>Angle</span>
         </button>
+
         <button id="btn-clear-target-global" class="btn btn-danger btn-sm btn-action-danger" title="Clear active target and reset search (Key: 'c')">
-          ✕ Clear
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+          <span>Clear</span>
         </button>
-        <button id="btn-undo-global" class="btn btn-secondary btn-sm btn-icon-sm desktop-only-btn" title="Undo last target/gallery action (Ctrl+Z)">
-          ↶
+
+        <button id="btn-undo-global" class="btn btn-secondary btn-sm btn-icon-sm desktop-only-btn" title="Undo last target/gallery action (Ctrl+Z)" aria-label="Undo">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7v6h6"></path>
+            <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path>
+          </svg>
         </button>
-        <button id="btn-redo-global" class="btn btn-secondary btn-sm btn-icon-sm desktop-only-btn" title="Redo last target/gallery action (Ctrl+Y)">
-          ↷
+        <button id="btn-redo-global" class="btn btn-secondary btn-sm btn-icon-sm desktop-only-btn" title="Redo last target/gallery action (Ctrl+Y)" aria-label="Redo">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 7v6h-6"></path>
+            <path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"></path>
+          </svg>
         </button>
         <button id="btn-guide-global" class="btn btn-secondary btn-sm desktop-only-btn" title="Interactive Operator Field Guide (Key: '?')">
-          ❓ Guide
+          Guide
         </button>
-        
+
         <div id="forensic-indicator" class="forensic-rec-indicator" style="display: none;">
           <span class="forensic-rec-dot"></span>
           <span class="forensic-rec-label">REC</span>
@@ -412,52 +506,59 @@
           <span id="forensic-rec-frames" class="forensic-rec-frames">0f</span>
         </div>
         <button id="btn-forensic-export" class="btn btn-forensic btn-sm" title="Export forensic evidence clip of target journey" style="display: none;">
-          📹 Export
+          Export
         </button>
 
         <div class="header-dropdown" id="dropdown-system">
-          <button id="btn-system-dropdown" class="btn btn-secondary btn-sm dropbtn btn-system-tactical" type="button" title="System Settings & Actions">
-            ⚙️ Actions ▾
+          <button id="btn-system-dropdown" class="btn btn-secondary btn-sm dropbtn btn-system-tactical" type="button" title="System Settings &amp; Actions">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09c-.658.003-1.25.396-1.51 1z"></path>
+            </svg>
+            <span>Actions</span>
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
           </button>
           <div class="dropdown-content" id="dropdown-system-content">
             <div class="dropdown-panel">
               <button id="btn-undo-dropdown" class="dropdown-item" title="Undo last target/gallery action (Ctrl+Z)">
-                <span>↶ Undo Action</span>
+                <span>Undo Action</span>
                 <span class="shortcut-pill">Ctrl+Z</span>
               </button>
               <button id="btn-redo-dropdown" class="dropdown-item" title="Redo last target/gallery action (Ctrl+Y)">
-                <span>↷ Redo Action</span>
+                <span>Redo Action</span>
                 <span class="shortcut-pill">Ctrl+Y</span>
               </button>
               <button id="btn-refresh-dropdown" class="dropdown-item" title="Restart and reconnect all camera feeds">
-                <span>🔄 Restart Feeds</span>
+                <span>Restart Feeds</span>
                 <span class="shortcut-pill">R</span>
               </button>
               <div class="dropdown-divider"></div>
               <button id="btn-source-live" class="dropdown-item" title="Switch active camera to Live Webcam">
-                <span>🎥 Switch to Live Feed</span>
+                <span>Switch to Live Feed</span>
               </button>
               <button id="btn-source-video" class="dropdown-item" title="Switch active camera to Pre-recorded Video">
-                <span>📼 Load Videos / Feeds</span>
+                <span>Load Videos / Feeds</span>
               </button>
               <button id="btn-fast-scan" class="dropdown-item" title="Fast Scan Footage">
-                <span>⏩ Fast Scan</span>
+                <span>Fast Scan</span>
               </button>
               <button id="btn-audit-global" class="dropdown-item" title="View Target Audit Trail">
-                <span>📜 Forensic Audit Trail</span>
+                <span>Forensic Audit Trail</span>
               </button>
               <div class="dropdown-divider"></div>
               <button id="btn-settings-global" class="dropdown-item" title="Advanced Settings (Shortcut: 's')">
-                <span>⚙️ Advanced Settings</span>
+                <span>Advanced Settings</span>
                 <span class="shortcut-pill">S</span>
               </button>
               <button id="btn-shortcuts-global" class="dropdown-item" title="Interactive Operator Field Guide (Shortcut: '?')">
-                <span>❓ Operator Field Guide</span>
+                <span>Operator Field Guide</span>
                 <span class="shortcut-pill">?</span>
               </button>
               <div class="dropdown-divider"></div>
               <button id="btn-quit-global" class="dropdown-item item-danger" title="Safely shutdown all camera pipelines and server (Shortcut: 'q')">
-                <span>⏻ System Shutdown</span>
+                <span>System Shutdown</span>
                 <span class="shortcut-pill">Q</span>
               </button>
             </div>
@@ -466,35 +567,35 @@
       </div>
     </header>
 
-    <!-- Main Content Workspace (Split: Center Matrix / Right Gallery) -->
+    <!-- Main Workspace (Center Stage + Right Gallery Panel) -->
     <div class="workspace">
-      
+
       <!-- Center Main Stage -->
       <main class="panel center-panel">
 
-        <!-- VIEW A: Multi-Camera Live Surveillance Video Matrix (Default) -->
+        <!-- VIEW A: Multi-Camera Live Matrix -->
         <section id="view-matrix" class="view-stage active">
           <div class="matrix-toolbar">
             <div class="matrix-title-group">
               <span class="live-pulse"></span>
-              <span class="matrix-heading">MULTI-CAMERA LIVE FEEDS</span>
+              <span class="matrix-heading">LIVE FEEDS</span>
               <span id="matrix-cam-count" class="badge-pill">0 Cameras Online</span>
             </div>
             <div class="matrix-grid-controls">
-              <span class="ctrl-label">Layout:</span>
+              <span class="ctrl-label">Layout</span>
               <button class="grid-btn active" data-layout="auto">Auto</button>
               <button class="grid-btn" data-layout="1x1">1x1</button>
               <button class="grid-btn" data-layout="2x2">2x2</button>
               <button class="grid-btn" data-layout="3x3">3x3</button>
-              <button id="btn-refresh-cameras" class="grid-btn" title="Restart all camera capture handles and reconnect live video feeds" style="margin-left: 8px; display: inline-flex; align-items: center; gap: 5px; color: var(--cyan-bright); border-color: rgba(0, 242, 254, 0.3);">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                  <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
+              <button id="btn-refresh-cameras" class="grid-btn grid-btn-accent" title="Restart all camera capture handles and reconnect live video feeds">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"></path>
                 </svg>
-                <span>Restart Feeds</span>
+                <span>Restart</span>
               </button>
-              <button id="btn-load-videos" class="grid-btn" title="Auto-load pre-recorded multi-camera videos from a directory" style="margin-left: 8px; display: inline-flex; align-items: center; gap: 5px; color: var(--amber-glow); border-color: rgba(245, 158, 11, 0.4);">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+              <button id="btn-load-videos" class="grid-btn grid-btn-warn" title="Auto-load pre-recorded multi-camera videos from a directory">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
                 </svg>
                 <span>Load Videos</span>
               </button>
@@ -502,39 +603,38 @@
           </div>
 
           <!-- Playback Toolbar -->
-          <div id="playback-toolbar" class="matrix-toolbar" style="display: none; border-top: 1px solid var(--border-color);">
-            <div class="matrix-title-group" style="gap: 10px; display: flex; align-items: center; flex-wrap: wrap;">
-              <span class="badge-pill" style="background: var(--amber-glow); color: #fff;">PLAYBACK MODE</span>
-              <button id="btn-playback-restart" class="btn btn-secondary btn-sm" title="Restart from beginning (00:00)">⏮ Restart</button>
-              <button id="btn-playback-back10" class="btn btn-secondary btn-sm" title="Rewind 10 seconds">⏪ -10s</button>
-              <button id="btn-play-pause" class="btn btn-primary btn-sm">Pause</button>
-              <button id="btn-playback-fwd10" class="btn btn-secondary btn-sm" title="Forward 10 seconds">⏩ +10s</button>
-              <button id="btn-speed-up" class="btn btn-secondary btn-sm">Speed: 1x</button>
+          <div id="playback-toolbar" class="matrix-toolbar playback-toolbar" style="display: none;">
+            <div class="matrix-title-group">
+              <span class="badge-pill badge-playback">PLAYBACK</span>
+              <button id="btn-playback-restart" class="btn btn-secondary btn-xs" title="Restart from beginning (00:00)">Restart</button>
+              <button id="btn-playback-back10" class="btn btn-secondary btn-xs" title="Rewind 10 seconds">-10s</button>
+              <button id="btn-play-pause" class="btn btn-primary btn-xs">Pause</button>
+              <button id="btn-playback-fwd10" class="btn btn-secondary btn-xs" title="Forward 10 seconds">+10s</button>
+              <button id="btn-speed-up" class="btn btn-secondary btn-xs">Speed: 1x</button>
             </div>
-            <div class="matrix-grid-controls" style="flex: 1; margin: 0 15px; display: flex; align-items: center; gap: 10px;">
-               <input type="range" id="playback-scrubber" min="0" max="100" value="0" style="flex: 1;" />
-               <span id="playback-time-display" style="font-family: monospace; font-size: 11px; color: var(--text-muted); min-width: 95px; text-align: right;">00:00 / 00:00</span>
+            <div class="playback-scrubber-wrap">
+              <input type="range" id="playback-scrubber" min="0" max="100" value="0" aria-label="Playback timeline">
+              <span id="playback-time-display" class="playback-time">00:00 / 00:00</span>
             </div>
-            <div class="matrix-grid-controls">
-               <button id="btn-finish-playback" class="btn btn-quit btn-sm">Complete Route</button>
-            </div>
+            <button id="btn-finish-playback" class="btn btn-quit btn-xs">Complete Route</button>
           </div>
 
-          <!-- Video Grid Container -->
+          <!-- Quick Operator Hints -->
           <div class="operator-quick-hints">
-            <div>
-              <span style="color: var(--cyan-bright); font-weight: 700;">💡 GUIDE:</span>
-              <span style="margin-left: 8px;"><strong>Left-Click:</strong> Lock Target</span> &bull;
-              <span style="margin-left: 8px;"><strong>Shift+Click:</strong> New Target</span> &bull;
-              <span style="margin-left: 8px;"><strong>A:</strong> Add Angle Crop</span> &bull;
-              <span style="margin-left: 8px;"><strong>C:</strong> Clear</span> &bull;
-              <span style="margin-left: 8px;"><strong>Space:</strong> Play/Pause</span> &bull;
-              <span style="margin-left: 8px;"><strong>Ctrl+Z:</strong> Undo</span>
+            <div class="hints-inline">
+              <span class="hints-tag">Controls</span>
+              <span><strong>Click:</strong> Lock Target</span>
+              <span>&bull; <strong>Shift+Click:</strong> New Target</span>
+              <span class="hints-secondary">&bull; <strong>A:</strong> Add Angle</span>
+              <span class="hints-secondary">&bull; <strong>C:</strong> Clear</span>
+              <span class="hints-secondary">&bull; <strong>Space:</strong> Play/Pause</span>
+              <span class="hints-secondary">&bull; <strong>Ctrl+Z:</strong> Undo</span>
             </div>
-            <button id="btn-quick-guide-link" class="btn btn-secondary btn-xs" style="font-size: 10px; padding: 2px 8px;">Full Guide (?) &raquo;</button>
+            <button id="btn-quick-guide-link" class="btn btn-secondary btn-xs">Full Guide (?)</button>
           </div>
+
+          <!-- Camera Video Grid -->
           <div id="camera-matrix-grid" class="camera-matrix-grid layout-auto">
-            <!-- Dynamic Camera Tiles Injected by app.js -->
             <div class="matrix-loading">
               <div class="spinner"></div>
               <span>Connecting to surveillance video feeds...</span>
@@ -542,102 +642,96 @@
           </div>
         </section>
 
-        <!-- VIEW B: Camera Graph Topology Editor Canvas & Camera Management -->
+        <!-- VIEW B: Camera Graph Topology Editor -->
         <section id="view-topology" class="view-stage" style="display: none;">
           <div class="canvas-toolbar">
-            <div class="tool-group">
-              <button id="tool-select" class="tool-btn active" title="Select / Move Nodes">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M3 3l7 18 3-7 7-3L3 3z"></path>
-                </svg>
-              </button>
-              <button id="tool-connect" class="tool-btn" title="Connect Cameras (Drag between nodes)">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <circle cx="6" cy="6" r="3"></circle>
-                  <circle cx="18" cy="18" r="3"></circle>
-                  <line x1="8.59" y1="8.59" x2="15.42" y2="15.42"></line>
-                </svg>
-              </button>
-            </div>
-
-            <div class="tool-group">
-              <button id="btn-zoom-in" class="tool-btn" title="Zoom In">+</button>
-              <button id="btn-zoom-out" class="tool-btn" title="Zoom Out">-</button>
-              <button id="btn-zoom-reset" class="tool-btn" title="Fit to Screen">Fit</button>
-            </div>
-
-            <div class="tool-group">
-              <button id="btn-filter-reid" class="tool-btn" title="Filter Re-ID Focus Only">👁 Re-ID Only</button>
-              <button id="btn-toggle-fov" class="tool-btn active" title="Toggle FOV Sight Cones">📐 FOV Cones</button>
-              <button id="btn-toggle-minimap" class="tool-btn active" title="Toggle Minimap">🗺 Minimap</button>
-            </div>
-
-            <div class="canvas-legend">
-              <span class="legend-item"><span class="edge-sample edge-overlap"></span> Overlap</span>
-              <span class="legend-item"><span class="edge-sample edge-adjacent"></span> Adjacent</span>
-              <span class="legend-item"><span class="edge-sample edge-travel"></span> Travel</span>
-            </div>
-
-            <div class="canvas-actions" style="display: flex; align-items: center; gap: 10px;">
-              <div class="view-switch" style="margin-right: 15px;">
-                <button id="btn-topo-map" class="mode-btn active">Map View</button>
-                <button id="btn-topo-list" class="mode-btn">List View</button>
+            <div class="canvas-toolbar-left">
+              <div class="tool-group">
+                <button id="tool-select" class="tool-btn active" title="Select / Move Nodes" aria-label="Select and move nodes">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 3l7 18 3-7 7-3L3 3z"></path>
+                  </svg>
+                </button>
+                <button id="tool-connect" class="tool-btn" title="Connect Cameras (Drag between nodes)" aria-label="Connect cameras">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="6" cy="6" r="3"></circle>
+                    <circle cx="18" cy="18" r="3"></circle>
+                    <line x1="8.59" y1="8.59" x2="15.42" y2="15.42"></line>
+                  </svg>
+                </button>
               </div>
-              <button id="btn-bulk-import-open" class="btn btn-secondary btn-sm" title="Bulk Import RTSP">📦 Bulk Import</button>
-              <button id="btn-validate" class="btn btn-secondary btn-sm">Validate</button>
-              <button id="btn-save" class="btn btn-primary btn-sm">Save Topology</button>
+
+              <div class="tool-group">
+                <button id="btn-zoom-in" class="tool-btn" title="Zoom In">+</button>
+                <button id="btn-zoom-out" class="tool-btn" title="Zoom Out">&minus;</button>
+                <button id="btn-zoom-reset" class="tool-btn" title="Fit to Screen">Fit</button>
+              </div>
+
+              <div class="tool-group">
+                <button id="btn-filter-reid" class="tool-btn" title="Filter Re-ID Focus Only">Re-ID Only</button>
+                <button id="btn-toggle-fov" class="tool-btn active" title="Toggle FOV Sight Cones">FOV Cones</button>
+                <button id="btn-toggle-minimap" class="tool-btn active" title="Toggle Minimap">Minimap</button>
+              </div>
+
+              <div class="canvas-legend">
+                <span class="legend-item"><span class="edge-sample edge-overlap"></span>Overlap</span>
+                <span class="legend-item"><span class="edge-sample edge-adjacent"></span>Adjacent</span>
+                <span class="legend-item"><span class="edge-sample edge-travel"></span>Travel</span>
+              </div>
+            </div>
+
+            <div class="canvas-actions">
+              <div class="view-switch">
+                <button id="btn-topo-map" class="mode-btn active">Map</button>
+                <button id="btn-topo-list" class="mode-btn">List</button>
+              </div>
+              <button id="btn-bulk-import-open" class="btn btn-secondary btn-xs" title="Bulk Import RTSP">Bulk Import</button>
+              <button id="btn-validate" class="btn btn-secondary btn-xs">Validate</button>
+              <button id="btn-save" class="btn btn-primary btn-xs">Save Topology</button>
             </div>
           </div>
 
           <div class="topology-stage-layout">
-            <!-- Left Topology Management Sidebar: Provision, Inspect, Probe -->
+            <!-- Left Topology Management Sidebar -->
             <aside class="topology-sidebar">
-              <!-- Sidebar Navigation Tabs -->
               <div class="topo-sidebar-tabs">
-                <button type="button" class="topo-tab-btn active" id="tab-topo-provision">
-                  <span>⚡</span> PROVISION
-                </button>
-                <button type="button" class="topo-tab-btn" id="tab-topo-inspect">
-                  <span>🔍</span> INSPECT
-                </button>
-                <button type="button" class="topo-tab-btn" id="tab-topo-discover">
-                  <span>📡</span> PROBE
-                </button>
+                <button type="button" class="topo-tab-btn active" id="tab-topo-provision">Provision</button>
+                <button type="button" class="topo-tab-btn" id="tab-topo-inspect">Inspect</button>
+                <button type="button" class="topo-tab-btn" id="tab-topo-discover">Probe</button>
               </div>
 
               <!-- Tab Pane A: Provision Camera -->
               <div id="pane-topo-provision" class="topo-tab-pane">
                 <div class="topo-card">
                   <div class="topo-card-header">
-                    <h4>SURVEILLANCE NODE PROVISIONING</h4>
-                    <span class="badge-pill" style="font-size: 9px; padding: 1px 6px;">HW INGEST</span>
+                    <h4>Node Provisioning</h4>
+                    <span class="badge-pill badge-pill-sm">HW Ingest</span>
                   </div>
 
                   <form id="form-custom-camera" class="topo-form">
-                    <!-- Quick Device Presets -->
                     <div class="form-row">
                       <label>Device Preset</label>
                       <div class="device-presets-grid">
-                        <button type="button" class="btn-preset active" data-preset="webcam">📹 USB Web</button>
-                        <button type="button" class="btn-preset" data-preset="rtsp">🌐 RTSP IP</button>
-                        <button type="button" class="btn-preset" data-preset="android">📱 IP Cam</button>
-                        <button type="button" class="btn-preset" data-preset="video">📼 Video</button>
-                        <button type="button" class="btn-preset" data-preset="synthetic">⚡ Synthetic</button>
+                        <button type="button" class="btn-preset active" data-preset="webcam">USB Web</button>
+                        <button type="button" class="btn-preset" data-preset="rtsp">RTSP IP</button>
+                        <button type="button" class="btn-preset" data-preset="android">IP Cam</button>
+                        <button type="button" class="btn-preset" data-preset="video">Video</button>
+                        <button type="button" class="btn-preset" data-preset="synthetic">Synthetic</button>
                       </div>
                     </div>
 
                     <div class="form-row">
-                      <label>Camera ID</label>
+                      <label for="custom-cam-id">Camera ID</label>
                       <input type="text" id="custom-cam-id" placeholder="cam_0" value="cam_0" required>
                     </div>
 
                     <div class="form-row">
-                      <label>Display Name / Location</label>
+                      <label for="custom-cam-name">Display Name / Location</label>
                       <input type="text" id="custom-cam-name" placeholder="Concourse Entry A" value="USB Webcam 0" required>
                     </div>
 
                     <div class="form-row">
-                      <label>Source Type</label>
+                      <label for="custom-cam-type">Source Type</label>
                       <select id="custom-cam-type">
                         <option value="webcam">Webcam (Device Index)</option>
                         <option value="rtsp">Network Stream (RTSP / HTTP IP Webcam)</option>
@@ -647,51 +741,49 @@
                     </div>
 
                     <div class="form-row">
-                      <label>Source URI / Index</label>
+                      <label for="custom-cam-source">Source URI / Index</label>
                       <input type="text" id="custom-cam-source" placeholder="0 or http://<ip>:8080/video or rtsp://..." value="0" required>
-                      <span style="font-size: 10px; color: var(--text-muted); margin-top: 2px; display: block;">
-                        Supported: Device index (<code>0</code>), RTSP, HTTP/HTTPS IP streams, or MP4 path.
-                      </span>
+                      <span class="form-hint">Supported: device index (<code>0</code>), RTSP, HTTP/HTTPS streams, or MP4 path.</span>
                     </div>
 
-                    <!-- Stream Live Probe Validator -->
-                    <div class="form-row" style="background: rgba(0, 240, 255, 0.03); border: 1px solid rgba(0, 240, 255, 0.12); border-radius: 4px; padding: 8px;">
-                      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                        <span style="font-size: 10px; font-weight: 700; color: var(--cyan-bright); text-transform: uppercase;">Stream Ingest Validation</span>
-                        <button type="button" id="btn-test-stream" class="btn btn-secondary btn-xs" style="padding: 2px 8px; font-size: 10px;">⚡ Probe Feed</button>
+                    <div class="form-sub-section">
+                      <div class="form-sub-header">
+                        <span class="form-sub-title">Stream Validation</span>
+                        <button type="button" id="btn-test-stream" class="btn btn-secondary btn-xs">Probe Feed</button>
                       </div>
-                      <div id="add-cam-preview-box" class="preview-box" style="display: none; height: 110px; margin-top: 6px;">
+                      <div id="add-cam-preview-box" class="preview-box preview-box-tall" style="display: none;">
                         <img id="add-cam-preview-img" style="display: none;" alt="Stream Preview">
                         <div id="add-cam-preview-placeholder" class="preview-placeholder">Testing Stream...</div>
                       </div>
-                      <div id="stream-probe-status" style="font-size: 9.5px; color: var(--text-muted); margin-top: 4px;">Status: Ready to probe</div>
+                      <div id="stream-probe-status" class="form-hint" style="margin-top: 4px;">Status: Ready to probe</div>
                     </div>
 
-                    <!-- Connect to Existing Node (Auto-Topology Integration) -->
-                    <div class="form-row" style="background: rgba(16, 185, 129, 0.03); border: 1px solid rgba(16, 185, 129, 0.15); border-radius: 4px; padding: 8px;">
-                      <label style="color: var(--emerald-bright);">Connect to Existing Node (Auto-Link)</label>
-                      <select id="custom-cam-connect-target" style="margin-top: 2px;">
-                        <option value="">-- None (Isolated Node) --</option>
-                      </select>
+                    <div class="form-sub-section">
+                      <div class="form-row">
+                        <label for="custom-cam-connect-target" class="form-sub-title form-sub-title-success">Connect to Existing Node</label>
+                        <select id="custom-cam-connect-target">
+                          <option value="">-- None (Isolated Node) --</option>
+                        </select>
+                      </div>
                       <div id="custom-cam-link-props" style="display: none; margin-top: 8px;">
-                        <div style="display: flex; gap: 8px;">
-                          <div style="flex: 1;">
-                            <label style="font-size: 9px;">Edge Type</label>
+                        <div class="form-inline-row">
+                          <div class="form-row" style="flex: 1;">
+                            <label for="custom-cam-edge-type">Edge Type</label>
                             <select id="custom-cam-edge-type">
-                              <option value="adjacent">Adjacent (Direct Next)</option>
-                              <option value="overlap">Overlap (Shared Field)</option>
-                              <option value="travel">Travel (Corridor Transit)</option>
+                              <option value="adjacent">Adjacent</option>
+                              <option value="overlap">Overlap</option>
+                              <option value="travel">Travel</option>
                             </select>
                           </div>
-                          <div style="width: 80px;">
-                            <label style="font-size: 9px;">Transit (s)</label>
-                            <input type="number" id="custom-cam-transit-s" value="4.5" min="0.5" step="0.5" style="padding: 4px;">
+                          <div class="form-row" style="width: 78px;">
+                            <label for="custom-cam-transit-s">Transit (s)</label>
+                            <input type="number" id="custom-cam-transit-s" value="4.5" min="0.5" step="0.5">
                           </div>
                         </div>
                       </div>
                     </div>
 
-                    <button type="submit" class="btn btn-primary btn-sm w-full" style="font-weight: 700; letter-spacing: 0.5px;">+ Inject Node into Topology</button>
+                    <button type="submit" class="btn btn-primary btn-sm w-full">Add Node to Topology</button>
                   </form>
                 </div>
               </div>
@@ -700,35 +792,36 @@
               <div id="pane-topo-inspect" class="topo-tab-pane" style="display: none;">
                 <div class="topo-card">
                   <div class="topo-card-header">
-                    <h4>PROPERTIES & SENSORS</h4>
-                    <span class="badge-pill" style="font-size: 9px; padding: 1px 6px;">TELEMETRY</span>
+                    <h4>Properties &amp; Sensors</h4>
+                    <span class="badge-pill badge-pill-sm">Telemetry</span>
                   </div>
-                  <div id="inspector-empty" class="empty-state">Click any camera node or transition edge on canvas to inspect</div>
+                  <div id="inspector-empty" class="empty-state">Click any camera node or transition edge on the canvas to inspect.</div>
 
-                  <!-- Node Inspector -->
                   <div id="inspector-node" style="display: none;">
                     <form id="form-edit-node" class="topo-form">
                       <div class="form-row">
-                        <label>Camera ID</label>
+                        <label for="prop-cam-id">Camera ID</label>
                         <input type="text" id="prop-cam-id" readonly class="readonly-input">
                       </div>
                       <div class="form-row">
-                        <label>Display Name</label>
+                        <label for="prop-cam-name">Display Name</label>
                         <input type="text" id="prop-cam-name" required>
                       </div>
-                      <div class="form-row">
-                        <label>Floor</label>
-                        <input type="text" id="prop-cam-floor" placeholder="Floor 1">
+                      <div class="form-inline-row">
+                        <div class="form-row" style="flex: 1;">
+                          <label for="prop-cam-floor">Floor</label>
+                          <input type="text" id="prop-cam-floor" placeholder="Floor 1">
+                        </div>
+                        <div class="form-row" style="flex: 1;">
+                          <label for="prop-cam-zone">Zone</label>
+                          <input type="text" id="prop-cam-zone" placeholder="East Wing">
+                        </div>
                       </div>
                       <div class="form-row">
-                        <label>Zone</label>
-                        <input type="text" id="prop-cam-zone" placeholder="East Wing">
-                      </div>
-                      <div class="form-row">
-                        <label>Group</label>
+                        <label for="prop-cam-group">Group</label>
                         <input type="text" id="prop-cam-group" placeholder="Indoor">
                       </div>
-                      <div class="form-row" style="margin-top: 10px; margin-bottom: 10px;">
+                      <div class="form-row">
                         <label>Live Feed Preview</label>
                         <div class="preview-box">
                           <img id="inspector-preview-image" style="display: none;" alt="Preview">
@@ -737,7 +830,7 @@
                         </div>
                       </div>
                       <div class="form-row">
-                        <label>Source Type</label>
+                        <label for="prop-cam-type">Source Type</label>
                         <select id="prop-cam-type">
                           <option value="webcam">Webcam</option>
                           <option value="rtsp">Network Stream (RTSP / HTTP IP Webcam)</option>
@@ -746,7 +839,7 @@
                         </select>
                       </div>
                       <div class="form-row">
-                        <label>Source</label>
+                        <label for="prop-cam-source">Source</label>
                         <input type="text" id="prop-cam-source" required>
                       </div>
                       <div class="form-row form-checkbox">
@@ -754,12 +847,11 @@
                       </div>
                       <div class="topo-btn-row">
                         <button type="submit" class="btn btn-primary btn-xs">Save Changes</button>
-                        <button type="button" id="btn-delete-node" class="btn btn-danger btn-xs">Remove Camera</button>
+                        <button type="button" id="btn-delete-node" class="btn btn-danger btn-xs">Remove</button>
                       </div>
                     </form>
                   </div>
 
-                  <!-- Edge Inspector -->
                   <div id="inspector-edge" style="display: none;">
                     <form id="form-edit-edge" class="topo-form">
                       <div class="form-row">
@@ -767,7 +859,7 @@
                         <div class="edge-nodes-display"><span id="prop-edge-source"></span> &rarr; <span id="prop-edge-target"></span></div>
                       </div>
                       <div class="form-row">
-                        <label>Edge Type</label>
+                        <label for="prop-edge-type">Edge Type</label>
                         <select id="prop-edge-type">
                           <option value="overlap">Overlap (Shared Field)</option>
                           <option value="adjacent">Adjacent (Direct Next)</option>
@@ -775,7 +867,7 @@
                         </select>
                       </div>
                       <div class="form-row">
-                        <label>Transit Latency (seconds)</label>
+                        <label for="prop-edge-weight">Transit Latency (seconds)</label>
                         <input type="number" id="prop-edge-weight" min="0.1" max="120.0" step="0.5" value="4.5">
                       </div>
                       <div class="topo-btn-row">
@@ -791,86 +883,85 @@
               <div id="pane-topo-discover" class="topo-tab-pane" style="display: none;">
                 <div class="topo-card">
                   <div class="topo-card-header">
-                    <h4>HARDWARE DISCOVERY</h4>
-                    <span class="badge-pill" style="font-size: 9px; padding: 1px 6px;">V4L2 / DSHOW</span>
+                    <h4>Hardware Discovery</h4>
+                    <span class="badge-pill badge-pill-sm">DSHOW / V4L2</span>
                   </div>
-                  <div style="display: flex; gap: 5px; margin-bottom: 10px; align-items: center;">
-                    <label style="font-size: 11px;">Index:</label>
-                    <input type="number" id="discover-start" value="0" min="0" max="20" style="width: 40px; padding: 2px;">
-                    <span style="font-size: 11px;">to</span>
-                    <input type="number" id="discover-end" value="4" min="1" max="20" style="width: 40px; padding: 2px;">
+                  <div class="discover-range-row">
+                    <label for="discover-start" class="ctrl-label">Index</label>
+                    <input type="number" id="discover-start" value="0" min="0" max="20">
+                    <span class="ctrl-label">to</span>
+                    <input type="number" id="discover-end" value="4" min="1" max="20">
                     <button id="btn-discover" class="btn btn-secondary btn-xs" style="margin-left: auto;">Probe USB</button>
                   </div>
-                  <div id="discovered-list" class="discovered-list" style="max-height: 180px; overflow-y: auto;">
-                    <div class="empty-state">Click 'Probe USB' to scan local webcams</div>
+                  <div id="discovered-list" class="discovered-list">
+                    <div class="empty-state">Click 'Probe USB' to scan local webcams.</div>
                   </div>
-                  <div class="preview-box" style="margin-top: 10px;">
+                  <div class="preview-box">
                     <img id="preview-image" style="display: none;" alt="Preview">
                     <div class="preview-placeholder">Camera Preview</div>
                     <div id="preview-info"></div>
                   </div>
                 </div>
               </div>
-      
+
               <!-- Topology Event Log Panel -->
-              <div class="topo-card" style="margin-top: 10px;">
+              <div class="topo-card">
                 <div class="topo-card-header">
-                  <h4>EVENT LOG</h4>
+                  <h4>Event Log</h4>
                 </div>
-                <div id="topo-event-log-container" style="min-height: 90px; max-height: 140px; overflow-y: auto; background: var(--bg-dark); border: 1px solid var(--border-color); border-radius: 4px; padding: 8px; font-family: 'JetBrains Mono', monospace; font-size: 10px;">
-                  <div style="color: var(--text-dim);">System initialized. Listening for topology events...</div>
+                <div id="topo-event-log-container" class="neu-log-well topo-event-log">
+                  <div class="text-muted">System initialized. Listening for topology events...</div>
                 </div>
               </div>
             </aside>
 
             <!-- Main Canvas Container -->
             <div id="canvas-container" class="canvas-container">
-              <div id="topo-search-bar" style="position: absolute; top: 10px; left: 10px; z-index: 10; display: flex; gap: 5px; background: rgba(8,12,20,0.85); backdrop-filter: blur(8px); padding: 5px; border: 1px solid var(--border-subtle); border-radius: 4px;">
-                <input type="text" id="topo-search-input" placeholder="Search cameras..." style="padding: 5px 8px; border: 1px solid var(--border-color); background: var(--bg-dark); color: #fff; width: 180px; font-size: 11px;">
-                <select id="topo-filter-zone" style="padding: 5px; border: 1px solid var(--border-color); background: var(--bg-dark); color: #fff; font-size: 11px;">
+              <div id="topo-search-bar" class="topo-search-bar">
+                <input type="text" id="topo-search-input" placeholder="Search cameras...">
+                <select id="topo-filter-zone" aria-label="Filter by zone">
                   <option value="">All Zones</option>
                 </select>
-                <select id="topo-filter-floor" style="padding: 5px; border: 1px solid var(--border-color); background: var(--bg-dark); color: #fff; font-size: 11px;">
+                <select id="topo-filter-floor" aria-label="Filter by floor">
                   <option value="">All Floors</option>
                 </select>
               </div>
-              
+
               <canvas id="graph-canvas"></canvas>
 
-              <!-- Tactical Telemetry HUD Strip at Bottom of Canvas -->
               <div class="canvas-telemetry-hud">
-                <div class="hud-item"><span class="hud-lbl">GRID:</span> <span class="hud-val">SEC-07A // EPSG:3857</span></div>
+                <div class="hud-item"><span class="hud-lbl">GRID:</span> <span class="hud-val">SEC-07A</span></div>
                 <div class="hud-item"><span class="hud-lbl">MESH:</span> <span class="hud-val text-cyan" id="hud-mesh-count">0 NODES ONLINE</span></div>
                 <div class="hud-item"><span class="hud-lbl">SEARCH:</span> <span class="hud-val text-amber" id="hud-search-radius">R = 0 (IDLE)</span></div>
-                <div class="hud-item"><span class="hud-lbl">TRACKED CHAIN:</span> <span class="hud-val text-emerald" id="hud-tracked-chain">NONE</span></div>
-                <div class="hud-item"><span class="hud-lbl">VECTOR ENGINE:</span> <span class="hud-val">KALMAN-FILTER v3</span></div>
+                <div class="hud-item"><span class="hud-lbl">CHAIN:</span> <span class="hud-val text-emerald" id="hud-tracked-chain">NONE</span></div>
               </div>
-              
-              <div id="topo-list-view" style="display: none; position: absolute; top: 50px; left: 10px; right: 10px; bottom: 10px; background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: 4px; overflow: auto; padding: 10px; z-index: 5;">
-                <div style="display: flex; gap: 10px; margin-bottom: 10px;">
-                  <button id="btn-list-enable-selected" class="btn btn-secondary btn-sm">Enable Selected</button>
-                  <button id="btn-list-disable-selected" class="btn btn-secondary btn-sm">Disable Selected</button>
-                  <button id="btn-list-delete-selected" class="btn btn-danger btn-sm">Delete Selected</button>
+
+              <div id="topo-list-view" class="topo-list-view" style="display: none;">
+                <div class="topo-list-actions">
+                  <button id="btn-list-enable-selected" class="btn btn-secondary btn-xs">Enable Selected</button>
+                  <button id="btn-list-disable-selected" class="btn btn-secondary btn-xs">Disable Selected</button>
+                  <button id="btn-list-delete-selected" class="btn btn-danger btn-xs">Delete Selected</button>
                 </div>
-                <table style="width: 100%; border-collapse: collapse; text-align: left;">
-                  <thead>
-                    <tr style="border-bottom: 1px solid var(--border-color);">
-                      <th style="padding: 8px;"><input type="checkbox" id="list-select-all"></th>
-                      <th style="padding: 8px;">ID</th>
-                      <th style="padding: 8px;">Name</th>
-                      <th style="padding: 8px;">Type</th>
-                      <th style="padding: 8px;">Source</th>
-                      <th style="padding: 8px;">Status</th>
-                      <th style="padding: 8px;">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody id="topo-list-tbody">
-                    <!-- Populated by JS -->
-                  </tbody>
-                </table>
+                <div class="table-scroll">
+                  <table class="neu-table">
+                    <thead>
+                      <tr>
+                        <th><input type="checkbox" id="list-select-all" aria-label="Select all cameras"></th>
+                        <th>ID</th>
+                        <th>Name</th>
+                        <th>Type</th>
+                        <th>Source</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="topo-list-tbody">
+                      <!-- Populated by JS -->
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
-
           </div>
         </section>
 
@@ -879,41 +970,38 @@
           <div class="search-dock-left">
             <span class="dock-title">SEARCH RADII</span>
             <div class="radius-stepper">
-              <div id="radius-step-0" class="step-pill step-active">Origin (Cam)</div>
+              <div id="radius-step-0" class="step-pill step-active">Origin</div>
               <div class="step-arrow">&rarr;</div>
-              <div id="radius-step-1" class="step-pill">Radius 1 (Adjacent)</div>
+              <div id="radius-step-1" class="step-pill">R1 Adjacent</div>
               <div class="step-arrow">&rarr;</div>
-              <div id="radius-step-2" class="step-pill">Radius 2 (Extended)</div>
+              <div id="radius-step-2" class="step-pill">R2 Extended</div>
               <div class="step-arrow">&rarr;</div>
-              <div id="radius-step-3" class="step-pill">Radius 3 (Perimeter)</div>
+              <div id="radius-step-3" class="step-pill">R3 Perimeter</div>
             </div>
           </div>
-
           <div class="search-dock-right">
-            <span class="dock-title" style="display: flex; align-items: center; gap: 8px;">
-              <span class="live-pulse" style="width: 7px; height: 7px;"></span>
-              MULTI-CAMERA GRAPH SEARCH
+            <span class="dock-title">
+              <span class="live-pulse"></span>
+              GRAPH SEARCH
             </span>
           </div>
         </footer>
-
       </main>
 
-      <!-- Right Panel: Vertical Target Gallery Column (Requirement #2) -->
+      <!-- Right Panel: Target Gallery & Forensic Transit Trail -->
       <aside class="panel right-panel gallery-column-panel">
         <div class="panel-header gallery-header">
           <div class="gallery-title-box">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="3" ry="3"></rect>
               <circle cx="8.5" cy="8.5" r="1.5"></circle>
               <polyline points="21 15 16 10 5 21"></polyline>
             </svg>
-            <h3>TARGET GALLERY</h3>
+            <h3>Target Gallery</h3>
           </div>
           <span id="gallery-count-badge" class="badge-pill">0 / 100</span>
         </div>
 
-        <!-- Target Info Card -->
         <div id="target-summary-card" class="target-summary-card">
           <div class="target-summary-row">
             <span class="summary-label">Target ID</span>
@@ -928,12 +1016,12 @@
             <span id="target-card-cam" class="summary-val">None</span>
           </div>
           <div class="target-summary-row">
-            <span class="summary-label">Appearance Samples</span>
+            <span class="summary-label">Samples</span>
             <span id="target-card-samples" class="summary-val">0 manual / 0 auto</span>
           </div>
 
           <div class="target-card-actions">
-            <button id="btn-card-add-sample" class="btn btn-secondary btn-sm btn-block">
+            <button id="btn-card-add-sample" class="btn btn-primary btn-sm btn-block">
               + Capture Current Angle
             </button>
             <button id="btn-card-clear" class="btn btn-outline-danger btn-sm btn-block">
@@ -942,101 +1030,52 @@
           </div>
         </div>
 
-        <!-- Vertically Scrollable Gallery Stream Column -->
         <div class="gallery-scroll-container">
           <div class="gallery-section-subhead">
-            <span>SAVED APPEARANCE CROPS</span>
-            <span class="subhead-hint">Scroll for all angles</span>
+            <span>Appearance Crops</span>
+            <span class="subhead-hint">Scroll for all</span>
           </div>
 
           <div id="gallery-cards-list" class="gallery-cards-list">
-            <!-- Empty state placeholder -->
             <div class="gallery-empty-state">
-              <div class="empty-icon">&#128100;</div>
+              <div class="empty-icon" aria-hidden="true">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+              </div>
               <div class="empty-text">No target locked</div>
               <div class="empty-hint">Click on any tracked person in a live camera feed to lock focus and seed their appearance gallery.</div>
             </div>
           </div>
         </div>
 
-        <!-- Forensic Transit Trail Panel (Relocated from bottom dock) -->
-        <div class="gallery-section-subhead" style="margin-top: 15px; border-top: 1px solid var(--border-color); padding-top: 12px; display: flex; justify-content: space-between; align-items: center;">
-          <span style="display: flex; align-items: center; gap: 6px;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <div class="gallery-section-subhead gallery-trail-header">
+          <span style="display: inline-flex; align-items: center; gap: 6px;">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="6" cy="6" r="3"></circle>
               <circle cx="18" cy="18" r="3"></circle>
               <path d="M6 9v6a3 3 0 0 0 3 3h6"></path>
             </svg>
-            FORENSIC TRANSIT TRAIL
+            Transit Trail
           </span>
-          <button id="btn-export-trail" class="btn btn-secondary btn-xs" title="Export target journey as flowchart diagram image" style="display: inline-flex; align-items: center; gap: 4px; font-size: 10px; padding: 2px 8px; border-color: rgba(0, 242, 254, 0.4); color: var(--cyan-bright);">
-            <span>📊</span> Export Trail
-          </button>
+          <button id="btn-export-trail" class="btn btn-secondary btn-xs" title="Export target journey as flowchart diagram image">Export</button>
         </div>
         <div id="transit-trail-display" class="sidebar-transit-trail">
-          <div class="trail-empty">No cross-camera movement recorded yet</div>
+          <div class="trail-empty">No cross-camera movement recorded yet.</div>
         </div>
       </aside>
-
-
     </div>
 
-    
-  <div class="operator-status-bar" style="position: fixed; bottom: 0; left: 0; width: 100%; height: 30px; background: var(--bg-dark); border-top: 1px solid var(--border-color); display: flex; align-items: center; padding: 0 15px; font-family: 'JetBrains Mono', monospace; font-size: 11px; z-index: 100;">
-    <div style="display: flex; gap: 20px; align-items: center; width: 100%;">
-        <div><span style="color: var(--text-dim);">UPTIME:</span> <span id="status-uptime">0s</span></div>
-        <div><span style="color: var(--text-dim);">FPS:</span> <span id="status-fps">0.0</span></div>
-        <div><span style="color: var(--text-dim);">GPU MEM:</span> <span id="status-gpu">0.0 MB</span></div>
-        <div><span style="color: var(--text-dim);">ACCEL:</span> <span id="status-hardware" style="color: var(--text-main);">AUTO</span></div>
-        <div><span style="color: var(--text-dim);">CASE:</span> <span id="active-case-display" style="cursor: pointer; color: var(--cyan-bright); text-decoration: underline; transition: color 0.2s;">[No Active Case]</span></div>
-        <div style="margin-left: auto; color: var(--cyan-bright);"><span id="status-mode">LIVE SURVEILLANCE</span></div>
-    </div>
-  </div>
-
-    
-    <!-- Audit Log Overlay -->
-    <div id="audit-overlay" class="overlay" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1000; align-items: center; justify-content: center;">
-      <div class="handoff-modal" style="background: var(--bg-panel); padding: 20px; border-radius: 8px; border: 1px solid var(--border-color); width: 800px; max-width: 90%; max-height: 80vh; display: flex; flex-direction: column;">
-        <h3 style="margin-top: 0; color: var(--cyan-bright);">Full Audit Trail</h3>
-        <div id="audit-modal-log-container" style="flex: 1; overflow-y: auto; background: var(--bg-dark); border: 1px solid var(--border-color); border-radius: 4px; padding: 10px; font-family: 'JetBrains Mono', monospace; font-size: 11px; margin-bottom: 10px; min-height: 400px;">
-            <div style="color: var(--text-dim);">Loading audit logs...</div>
-        </div>
-        <div style="display: flex; gap: 10px; justify-content: space-between; align-items: center;">
-            <button type="button" id="btn-audit-clear" class="btn btn-outline-danger btn-sm" style="color: var(--red-glow); border-color: rgba(244,63,94,0.4);">🗑️ Clear Audit Trail</button>
-            <button type="button" id="btn-audit-close" class="btn btn-secondary">Close</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Video Directory Loader Modal -->
-    <div id="video-dir-modal" class="overlay" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.85); z-index: 1000; align-items: center; justify-content: center;">
-      <div class="handoff-modal" style="background: var(--bg-panel); padding: 24px; border-radius: 8px; border: 1px solid var(--border-color); width: 560px; max-width: 95%; display: flex; flex-direction: column; gap: 16px; box-shadow: 0 10px 40px rgba(0,0,0,0.7);">
-        <div style="display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border-color); padding-bottom: 12px;">
-          <h3 style="margin: 0; color: var(--cyan-bright); font-size: 16px; display: flex; align-items: center; gap: 8px;">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
-            </svg>
-            Auto-Load Multi-Camera Video Directory
-          </h3>
-          <button type="button" id="btn-video-dir-close" class="btn-icon" style="background:none; border:none; color:var(--text-dim); cursor:pointer; font-size:20px; line-height: 1;">&times;</button>
-        </div>
-        <p style="margin: 0; font-size: 12px; color: var(--text-dim); line-height: 1.5;">
-          Specify a directory path containing recorded video files (.mp4, .avi, .mkv). Argus will auto-discover all cameras, generate graph connections with transition times, and stream the multi-camera footage simultaneously.
-        </p>
-        <div style="display: flex; flex-direction: column; gap: 6px;">
-          <label style="font-size: 11px; font-weight: 600; color: var(--text-bright); text-transform: uppercase; letter-spacing: 0.5px;">Directory Path</label>
-          <input type="text" id="video-dir-path-input" placeholder="e.g. test_footage/EPFL campus" value="test_footage/EPFL campus" style="background: var(--bg-dark); border: 1px solid var(--border-color); border-radius: 4px; padding: 10px 12px; color: var(--text-bright); font-family: 'JetBrains Mono', monospace; font-size: 12px; width: 100%; box-sizing: border-box;" />
-        </div>
-        <div style="display: flex; gap: 12px;">
-          <div style="flex: 1; display: flex; flex-direction: column; gap: 6px;">
-            <label style="font-size: 11px; font-weight: 600; color: var(--text-bright); text-transform: uppercase; letter-spacing: 0.5px;">Typical Transit Time (s)</label>
-            <input type="number" id="video-dir-transit-input" min="1" max="120" value="5" style="background: var(--bg-dark); border: 1px solid var(--border-color); border-radius: 4px; padding: 8px 12px; color: var(--text-bright); font-family: 'JetBrains Mono', monospace; font-size: 12px; width: 100%; box-sizing: border-box;" />
-          </div>
-        </div>
-        <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 6px;">
-          <button type="button" id="btn-video-dir-cancel" class="btn btn-secondary">Cancel</button>
-          <button type="button" id="btn-video-dir-submit" class="btn btn-primary" style="background: var(--cyan-bright); color: #000; font-weight: 600; border: none; padding: 8px 16px; border-radius: 4px; cursor: pointer;">Load Directory</button>
-        </div>
+    <!-- Bottom Operator Status Bar (Real flex child — zero overlap) -->
+    <div class="operator-status-bar">
+      <div class="status-bar-inner">
+        <div class="status-metric"><span class="status-lbl">UPTIME:</span> <span id="status-uptime" class="status-val">0s</span></div>
+        <div class="status-metric"><span class="status-lbl">FPS:</span> <span id="status-fps" class="status-val">0.0</span></div>
+        <div class="status-metric"><span class="status-lbl">GPU MEM:</span> <span id="status-gpu" class="status-val">0.0 MB</span></div>
+        <div class="status-metric"><span class="status-lbl">ACCEL:</span> <span id="status-hardware" class="status-val">AUTO</span></div>
+        <div class="status-metric"><span class="status-lbl">CASE:</span> <span id="active-case-display" class="status-case-link">[No Active Case]</span></div>
+        <div class="status-mode-right"><span id="status-mode">LIVE SURVEILLANCE</span></div>
       </div>
     </div>
 

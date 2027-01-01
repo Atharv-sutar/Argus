@@ -28,6 +28,7 @@ class SurveillanceApp {
     this.graphCanvas = null;
 
     this.initElements();
+    this.initTheme();
     this.initEvents();
     this.loadLiveMatrix();
     this.startPolling();
@@ -111,7 +112,47 @@ class SurveillanceApp {
     this.annotations = [];
     this.annoPollTimer = null;
     this.currentPlaybackMs = 0; // fallback tracking
+    this.btnThemeToggle = document.getElementById('btn-theme-toggle');
+  }
 
+  initTheme() {
+    let initial = 'light';
+    try {
+      const saved = localStorage.getItem('argus-theme');
+      if (saved === 'dark' || saved === 'light') {
+        initial = saved;
+      }
+    } catch (_) {}
+    this.applyTheme(initial, false);
+
+    if (this.btnThemeToggle) {
+      this.btnThemeToggle.addEventListener('click', () => {
+        const isDark = document.body.classList.contains('theme-dark');
+        this.applyTheme(isDark ? 'light' : 'dark', true);
+      });
+    }
+  }
+
+  applyTheme(theme, persist = true) {
+    const mode = theme === 'dark' ? 'dark' : 'light';
+    document.body.classList.toggle('theme-dark', mode === 'dark');
+    document.body.classList.toggle('theme-light', mode === 'light');
+    document.documentElement.dataset.theme = mode;
+    if (this.btnThemeToggle) {
+      this.btnThemeToggle.setAttribute('aria-checked', mode === 'dark' ? 'true' : 'false');
+      const label = this.btnThemeToggle.querySelector('.theme-toggle-label');
+      if (label) {
+        label.textContent = mode === 'dark' ? 'Dark' : 'Light';
+      }
+    }
+    if (persist) {
+      try {
+        localStorage.setItem('argus-theme', mode);
+      } catch (_) {}
+    }
+    if (this.graphCanvas && typeof this.graphCanvas.render === 'function') {
+      this.graphCanvas.render();
+    }
   }
 
   initEvents() {
@@ -435,18 +476,16 @@ class SurveillanceApp {
           this._lastGalleryState = 'UNSELECTED';
           this.galleryCardsList.innerHTML = `
             <div class="gallery-empty-state">
-              <div class="empty-icon">&#128100;</div>
               <div class="empty-text">No target locked</div>
-              <div class="empty-hint">Shift+Click on any person in a feed to start tracking.</div>
+              <div class="empty-hint">Click any tracked person in a live feed to start tracking.</div>
             </div>`;
         }
         if (this.transitTrailEl) {
           this._lastTrailSig = null;
           this.transitTrailEl.innerHTML = `
-            <div class="trail-empty" style="padding: 20px 8px; text-align: center; color: var(--text-muted); font-size: 11px; line-height: 1.5;">
-              <span style="font-size: 14px;">🚶</span><br>
-              <span>No cross-camera transit recorded yet.</span><br>
-              <span style="font-size: 9.5px; color: var(--text-dim);">Lock a target to trace movements across cameras.</span>
+            <div class="trail-empty">
+              No cross-camera transit recorded yet.<br>
+              <span>Lock a target to trace movements across cameras.</span>
             </div>`;
         }
         if (this.graphCanvas) {
@@ -919,22 +958,21 @@ class SurveillanceApp {
             this.caseTableBody.innerHTML = '';
             data.cases.forEach(c => {
                 const tr = document.createElement('tr');
-                tr.style.borderBottom = '1px solid var(--border-color)';
                 const isActive = (c.case_id === this.activeCaseId);
                 const safeId = API.escapeHtml(c.case_id);
                 const safeStatus = API.escapeHtml(c.status);
                 const safeDate = API.escapeHtml(new Date(c.created_at).toLocaleString());
 
                 tr.innerHTML = `
-                    <td style="padding: 8px;">${safeId} ${isActive ? '<span style="color:var(--cyan-bright)">(Active)</span>' : ''}</td>
-                    <td style="padding: 8px;">${safeStatus}</td>
-                    <td style="padding: 8px;">${safeDate}</td>
-                    <td style="padding: 8px;">
+                    <td>${safeId} ${isActive ? '<span class="text-cyan">(Active)</span>' : ''}</td>
+                    <td>${safeStatus}</td>
+                    <td>${safeDate}</td>
+                    <td style="white-space: nowrap;">
                         ${!isActive
-                            ? `<button class="btn btn-primary js-case-open" style="padding: 2px 6px; font-size: 12px;">Open</button>`
-                            : `<button class="btn btn-secondary js-case-close" style="padding: 2px 6px; font-size: 12px;">Close</button>`}
-                        <button class="btn btn-secondary js-case-del" style="padding: 2px 6px; font-size: 12px;">Del</button>
-                        <button class="btn btn-secondary js-case-export" style="padding: 2px 6px; font-size: 12px; margin-left: 4px;">Export</button>
+                            ? `<button class="btn btn-primary btn-xs js-case-open">Open</button>`
+                            : `<button class="btn btn-secondary btn-xs js-case-close">Close</button>`}
+                        <button class="btn btn-secondary btn-xs js-case-del">Del</button>
+                        <button class="btn btn-secondary btn-xs js-case-export">Export</button>
                     </td>
                 `;
                 tr.querySelector('.js-case-open')?.addEventListener('click', () => this.openCase(c.case_id));
@@ -1114,7 +1152,8 @@ class SurveillanceApp {
                 const line1 = document.createElement('div');
                 line1.textContent = `HARDWARE: ${hw.device_name || hw.device_type} · ${vramTxt} · Tier=${hw.tier_label || hw.tier}`;
                 const line2 = document.createElement('div');
-                line2.style.color = '#94a3b8';
+                line2.style.color = 'var(--text-muted)';
+                line2.style.marginTop = '3px';
                 line2.textContent = `STACK: Det=${hw.detector_backend || 'auto'} (b=${hw.detection_batch_size || '?'}) · ReID=${hw.reid_model || reidSettings.active_model || 'auto'} (${hw.reid_backend || reidSettings.active_backend || ''}) · Caps=[${caps.join(', ') || 'FP32'}]`;
                 hwBanner.appendChild(line1);
                 hwBanner.appendChild(line2);
@@ -1241,20 +1280,20 @@ class SurveillanceApp {
             }
 
             const timeStr = d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-            let color = '#94a3b8'; // default
-            if (log.event_type.includes('START') || log.event_type.includes('MATCH')) color = '#00f2fe';
-            if (log.event_type.includes('LOST') || log.event_type.includes('REJECT') || log.event_type.includes('REMOVE') || log.event_type.includes('CLEAR')) color = 'var(--red-glow)';
-            if (log.event_type.includes('ADD') || log.event_type.includes('ACCEPT') || log.event_type.includes('LOCKED') || log.event_type.includes('CONFIRMED')) color = '#10b981';
-            if (log.event_type.includes('CORRECTION') || log.event_type.includes('EXPAND') || log.event_type.includes('UNCERTAIN')) color = '#f59e0b';
-            
+            let color = 'var(--text-secondary)';
+            if (log.event_type.includes('START') || log.event_type.includes('MATCH')) color = 'var(--accent)';
+            if (log.event_type.includes('LOST') || log.event_type.includes('REJECT') || log.event_type.includes('REMOVE') || log.event_type.includes('CLEAR')) color = 'var(--danger)';
+            if (log.event_type.includes('ADD') || log.event_type.includes('ACCEPT') || log.event_type.includes('LOCKED') || log.event_type.includes('CONFIRMED')) color = 'var(--success)';
+            if (log.event_type.includes('CORRECTION') || log.event_type.includes('EXPAND') || log.event_type.includes('UNCERTAIN')) color = 'var(--warning)';
+
             const detailObj = log.detail || log.details || {};
             const detailStr = (typeof detailObj === 'object') ? JSON.stringify(detailObj) : String(detailObj);
-            const camTag = log.camera_id ? `<span style="background: rgba(255,255,255,0.08); padding: 1px 6px; border-radius: 3px; color: #a1a1aa; margin-right: 6px; font-size: 10px;">${API.escapeHtml(log.camera_id)}</span>` : '';
-            
-            htmlParts.push(`<div style="margin-bottom: 6px; display: flex; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 4px; align-items: baseline;">
-              <span style="color: #64748b; min-width: 80px; font-family: monospace;">[${API.escapeHtml(timeStr)}]</span>
-              <span style="color: ${color}; min-width: 160px; font-weight: 600;">${API.escapeHtml(log.event_type)}</span>
-              <span style="color: #cbd5e1; word-break: break-all; flex: 1;">${camTag}${API.escapeHtml(detailStr)}</span>
+            const camTag = log.camera_id ? `<span class="audit-cam-tag">${API.escapeHtml(log.camera_id)}</span>` : '';
+
+            htmlParts.push(`<div class="audit-row">
+              <span class="audit-time">[${API.escapeHtml(timeStr)}]</span>
+              <span class="audit-type" style="color: ${color};">${API.escapeHtml(log.event_type)}</span>
+              <span class="audit-detail">${camTag}${API.escapeHtml(detailStr)}</span>
             </div>`);
           }
           auditModalContainer.innerHTML = htmlParts.join('');
@@ -1510,14 +1549,14 @@ class SurveillanceApp {
       const safeFloor = API.escapeHtml(c.floor || '-');
       const safeZone = API.escapeHtml(c.zone || '-');
       return `
-      <tr style="border-bottom: 1px solid var(--border-color); background: ${c.enabled ? 'transparent' : 'rgba(255,0,0,0.05)'}">
-        <td style="padding: 8px;"><input type="checkbox" class="list-item-checkbox" data-id="${safeId}"></td>
-        <td style="padding: 8px; font-family: monospace;">${safeId}</td>
-        <td style="padding: 8px;">${safeName} ${c.enabled ? '' : '<span style="color:var(--red-glow); font-size:10px;">(DISABLED)</span>'}</td>
-        <td style="padding: 8px;">${safeType}</td>
-        <td style="padding: 8px; font-size: 11px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${safeSource}">${safeSource}</td>
-        <td style="padding: 8px;">${safeFloor} / ${safeZone}</td>
-        <td style="padding: 8px;">
+      <tr class="${c.enabled ? '' : 'row-disabled'}">
+        <td><input type="checkbox" class="list-item-checkbox" data-id="${safeId}"></td>
+        <td class="mono-font">${safeId}</td>
+        <td>${safeName} ${c.enabled ? '' : '<span class="text-danger" style="font-size:10px;">(DISABLED)</span>'}</td>
+        <td>${safeType}</td>
+        <td style="font-size: 11px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${safeSource}">${safeSource}</td>
+        <td>${safeFloor} / ${safeZone}</td>
+        <td>
           <button class="btn btn-secondary btn-xs js-toggle-cam" data-camera-id="${safeId}">${c.enabled ? 'Disable' : 'Enable'}</button>
         </td>
       </tr>
@@ -1585,11 +1624,11 @@ class SurveillanceApp {
 
     // 3. Immediately render clean shutdown screen for instant user feedback
     document.body.innerHTML = `
-      <div style="height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0f17;color:#94a3b8;font-family:system-ui,-apple-system,sans-serif;flex-direction:column;gap:14px;text-align:center;">
-        <div style="width:52px;height:52px;border-radius:50%;background:rgba(0,242,254,0.1);border:1px solid #00f2fe;display:flex;align-items:center;justify-content:center;color:#00f2fe;font-size:24px;">&#10003;</div>
-        <h2 style="color:#f8fafc;margin:0;font-weight:600;font-size:20px;">Argus Surveillance Operations Center Closed</h2>
-        <p style="margin:0;max-width:420px;font-size:13px;line-height:1.5;color:#94a3b8;">All camera capture streams, AI models, and background workers have been terminated cleanly.</p>
-        <p style="font-size:11px;color:#64748b;margin-top:8px;">You can safely close this browser window or tab.</p>
+      <div class="shutdown-screen">
+        <div class="shutdown-icon">&#10003;</div>
+        <h2>Argus Operations Center Closed</h2>
+        <p>All camera capture streams, AI models, and background workers have been terminated cleanly.</p>
+        <p class="text-muted" style="font-size:11px;">You can safely close this browser window or tab.</p>
       </div>
     `;
 
@@ -1767,27 +1806,27 @@ class SurveillanceApp {
 
       let tileClass = 'camera-tile';
       let badgeClass = 'badge-standby';
-      let badgeText = '⏸️ STANDBY';
+      let badgeText = 'STANDBY';
 
       const camStatus = cam.status ? cam.status.toUpperCase() : 'UNKNOWN';
 
       if (!cam.enabled || camStatus === 'OFFLINE' || camStatus === 'ERROR') {
         badgeClass = 'badge-offline';
-        badgeText = '🔴 OFFLINE';
+        badgeText = 'OFFLINE';
       } else if (isAct) {
         tileClass += ' tile-active';
         badgeClass = 'badge-active';
-        badgeText = '🟢 ACTIVE FOCUS';
+        badgeText = 'ACTIVE';
       } else if (isSearch) {
         tileClass += ' tile-searching';
         badgeClass = 'badge-searching';
-        badgeText = '🟡 SEARCHING';
+        badgeText = 'SEARCHING';
       } else if (camStatus === 'ONLINE') {
         badgeClass = 'badge-standby';
-        badgeText = '🟢 LIVE (STANDBY)';
+        badgeText = 'LIVE';
       } else if (camStatus === 'CONNECTING') {
         badgeClass = 'badge-searching';
-        badgeText = '🟡 CONNECTING';
+        badgeText = 'CONNECTING';
       }
 
       const useMjpegStream = mjpegIds.has(cam.camera_id);
@@ -1826,7 +1865,7 @@ class SurveillanceApp {
           
           <div class="camera-tile-overlay">
             <button class="tile-overlay-btn btn-focus-cam" data-cam="${safeCamId}">Set Active</button>
-            <span class="tile-overlay-hint" style="font-size:10px; color:#94a3b8;">${isAct ? 'Click: Correct Target | Shift+Click: New Target' : 'Click: Focus this Feed'}</span>
+            <span class="tile-overlay-hint">${isAct ? 'Click: Correct Target · Shift+Click: New Target' : 'Click: Focus Feed'}</span>
             <button class="tile-overlay-btn btn-snap-cam" data-cam="${safeCamId}">+ Angle</button>
           </div>
         </div>
@@ -1959,10 +1998,9 @@ class SurveillanceApp {
           }
           if (this.transitTrailEl) {
             this.transitTrailEl.innerHTML = `
-              <div class="trail-empty" style="padding: 20px 8px; text-align: center; color: var(--text-muted); font-size: 11px; line-height: 1.5;">
-                <span style="font-size: 14px;">🚶</span><br>
-                <span>No cross-camera transit recorded yet.</span><br>
-                <span style="font-size: 9.5px; color: var(--text-dim);">Lock a target to trace movements across cameras.</span>
+              <div class="trail-empty">
+                No cross-camera transit recorded yet.<br>
+                <span>Lock a target to trace movements across cameras.</span>
               </div>`;
           }
         }
@@ -2172,27 +2210,27 @@ class SurveillanceApp {
           const dateStr = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
           if (dateStr !== lastDateStr) {
             lastDateStr = dateStr;
-            htmlParts.push(`<div style="margin: 8px 0 4px 0; padding: 2px 6px; background: rgba(255,255,255,0.06); border-radius: 3px; color: var(--text-dim); font-size: 10px; font-weight: 600;">📅 ${API.escapeHtml(dateStr)}</div>`);
+            htmlParts.push(`<div class="audit-date-divider" style="margin: 6px 0 4px 0; font-size: 10px;">${API.escapeHtml(dateStr)}</div>`);
           }
 
           const timeStr = d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-          let color = '#94a3b8'; // default
-          if (log.event_type.includes('START') || log.event_type.includes('MATCH')) color = '#00f2fe';
-          if (log.event_type.includes('LOST') || log.event_type.includes('REJECT') || log.event_type.includes('REMOVE') || log.event_type.includes('CLEAR')) color = 'var(--red-glow)';
-          if (log.event_type.includes('ADD') || log.event_type.includes('ACCEPT') || log.event_type.includes('LOCKED') || log.event_type.includes('CONFIRMED')) color = '#10b981';
-          if (log.event_type.includes('CORRECTION') || log.event_type.includes('EXPAND') || log.event_type.includes('UNCERTAIN')) color = '#f59e0b';
-          
+          let color = 'var(--text-secondary)';
+          if (log.event_type.includes('START') || log.event_type.includes('MATCH')) color = 'var(--accent)';
+          if (log.event_type.includes('LOST') || log.event_type.includes('REJECT') || log.event_type.includes('REMOVE') || log.event_type.includes('CLEAR')) color = 'var(--danger)';
+          if (log.event_type.includes('ADD') || log.event_type.includes('ACCEPT') || log.event_type.includes('LOCKED') || log.event_type.includes('CONFIRMED')) color = 'var(--success)';
+          if (log.event_type.includes('CORRECTION') || log.event_type.includes('EXPAND') || log.event_type.includes('UNCERTAIN')) color = 'var(--warning)';
+
           const detailObj = log.detail || log.details || {};
           const fullDetStr = (typeof detailObj === 'object') ? JSON.stringify(detailObj) : String(detailObj);
           let detStr = fullDetStr;
           if (detStr.length > 55) {
              detStr = detStr.substring(0, 52) + '...';
           }
-          
-          htmlParts.push(`<div style="margin-bottom: 4px; display: flex; gap: 8px; font-size: 11px;">
-            <span style="color: #64748b;">[${API.escapeHtml(timeStr)}]</span>
-            <span style="color: ${color}; min-width: 120px; font-weight: 600;">${API.escapeHtml(log.event_type)}</span>
-            <span style="color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${API.escapeHtml(fullDetStr)}">${API.escapeHtml(detStr)}</span>
+
+          htmlParts.push(`<div style="margin-bottom: 4px; display: flex; gap: 6px; font-size: 10.5px; min-width: 0;">
+            <span class="text-muted" style="flex-shrink: 0;">[${API.escapeHtml(timeStr)}]</span>
+            <span style="color: ${color}; font-weight: 600; flex-shrink: 0;">${API.escapeHtml(log.event_type)}</span>
+            <span style="color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${API.escapeHtml(fullDetStr)}">${API.escapeHtml(detStr)}</span>
           </div>`);
         }
         
@@ -2235,9 +2273,9 @@ class SurveillanceApp {
 
       if (this.targetState === 'LOST_PERMANENTLY') {
         this.hdrTargetState.textContent = 'TARGET LOST';
-        this.hdrTargetState.className = `chip-val chip-badge state-lost-perm`;
-        this.hdrTargetState.style.background = 'var(--red-glow)';
-        this.hdrTargetState.style.color = '#fff';
+        this.hdrTargetState.className = 'chip-val chip-badge state-lost-perm';
+        this.hdrTargetState.style.background = '';
+        this.hdrTargetState.style.color = '';
       } else {
         this.hdrTargetState.textContent = this.targetState;
         this.hdrTargetState.className = `chip-val chip-badge state-${this.targetState.toLowerCase()}`;
@@ -2309,7 +2347,7 @@ class SurveillanceApp {
 
       if (scoreKeys.length > 0) {
         const scoreStr = scoreKeys.map(k => `#${API.escapeHtml(k)}: ${Number(scores[k]).toFixed(2)}`).join(' | ');
-        this.cardTargetSamples.innerHTML = `<span style="color:#00f2fe;font-weight:600;">Sim: ${scoreStr}</span> (${Number(gMan)}m/${Number(gAuto)}a)`;
+        this.cardTargetSamples.innerHTML = `<span class="text-cyan" style="font-weight:600;">Sim: ${scoreStr}</span> (${Number(gMan)}m/${Number(gAuto)}a)`;
       } else {
         this.cardTargetSamples.textContent = `${gMan} manual / ${gAuto} auto`;
       }
@@ -2329,10 +2367,9 @@ class SurveillanceApp {
           this._lastTrailSig = trailSig;
           if (trail.length === 0) {
           this.transitTrailEl.innerHTML = `
-            <div class="trail-empty" style="padding: 20px 8px; text-align: center; color: var(--text-muted); font-size: 11px; line-height: 1.5;">
-              <span style="font-size: 14px;">🚶</span><br>
-              <span>No cross-camera transit recorded yet.</span><br>
-              <span style="font-size: 9.5px; color: var(--text-dim);">Lock a target to trace movements across cameras.</span>
+            <div class="trail-empty">
+              No cross-camera transit recorded yet.<br>
+              <span>Lock a target to trace movements across cameras.</span>
             </div>`;
         } else {
           const activeCam = st.active_camera_id;
@@ -2595,9 +2632,8 @@ class SurveillanceApp {
       if (thumbs.length === 0) {
         this.galleryCardsList.innerHTML = `
           <div class="gallery-empty-state">
-            <div class="empty-icon">&#128100;</div>
             <div class="empty-text">No target locked</div>
-            <div class="empty-hint">Shift+Click on any person in a feed to start tracking.</div>
+            <div class="empty-hint">Click on any tracked person in a feed to start tracking.</div>
           </div>
         `;
         return;
@@ -2606,13 +2642,12 @@ class SurveillanceApp {
       if (this.targetState === 'UNSELECTED') {
         const items = [...thumbs].reverse();
         this.galleryCardsList.innerHTML = `
-          <div class="gallery-empty-state" style="border: 1px solid rgba(0, 242, 254, 0.3); background: rgba(0, 242, 254, 0.05); margin-bottom: 12px; height: auto; padding: 16px;">
-            <div class="empty-icon" style="color: #00f2fe;">&#128100;</div>
-            <div class="empty-text" style="color: #00f2fe; margin-bottom: 8px;">Previous Gallery Loaded</div>
-            <div class="empty-hint" style="color: #94a3b8; font-size: 11px;">Click on a person in any feed to resume tracking, or clear gallery.</div>
-            <button class="btn btn-danger btn-sm js-clear-gallery-btn" style="margin-top: 12px;">Clear Gallery</button>
+          <div class="gallery-empty-state gallery-prev-banner">
+            <div class="empty-text text-cyan">Previous Gallery Loaded</div>
+            <div class="empty-hint">Click on a person in any feed to resume tracking, or clear gallery.</div>
+            <button class="btn btn-danger btn-sm js-clear-gallery-btn" style="margin-top: 8px;">Clear Gallery</button>
           </div>
-          <div style="opacity: 0.5; pointer-events: none;">
+          <div style="opacity: 0.55; pointer-events: none;">
             ${items.map(t => this.renderGalleryCard(t)).join('')}
           </div>
         `;
@@ -2674,16 +2709,37 @@ class SurveillanceApp {
         throw new Error('Canvas 2D context not available');
       }
 
+      // Theme-aware palette for exported flowchart PNG
+      const isDarkExport = document.body.classList.contains('theme-dark');
+      const exp = isDarkExport
+        ? {
+            bg0: '#212734', bg1: '#1b212d', grid: 'rgba(148,163,184,0.06)',
+            accent: '#60a5fa', accentSoft: 'rgba(96,165,250,0.14)', accentLine: 'rgba(96,165,250,0.5)',
+            title: '#eaeef6', text: '#e2e8f0', muted: '#94a3b8',
+            cardBg: '#252c3b', cardBorder: 'rgba(255,255,255,0.12)',
+            success: '#34d399', successSoft: 'rgba(52,211,153,0.15)', successLine: 'rgba(52,211,153,0.5)',
+            warning: '#fbbf24', warningSoft: 'rgba(251,191,36,0.15)', warningLine: 'rgba(251,191,36,0.5)',
+            pillBg: '#1b212d', liveNumText: '#0f172a',
+          }
+        : {
+            bg0: '#e9ecf1', bg1: '#dfe3ea', grid: 'rgba(100,116,139,0.09)',
+            accent: '#2563eb', accentSoft: 'rgba(37,99,235,0.10)', accentLine: 'rgba(37,99,235,0.45)',
+            title: '#171c26', text: '#1e293b', muted: '#5b6678',
+            cardBg: '#f1f3f7', cardBorder: 'rgba(100,116,139,0.28)',
+            success: '#047857', successSoft: 'rgba(5,150,105,0.12)', successLine: 'rgba(5,150,105,0.45)',
+            warning: '#b45309', warningSoft: 'rgba(217,119,6,0.13)', warningLine: 'rgba(217,119,6,0.45)',
+            pillBg: '#f1f3f7', liveNumText: '#ffffff',
+          };
+
       // Background gradient
       const bgGrad = ctx.createLinearGradient(0, 0, 0, canvas.height);
-      bgGrad.addColorStop(0, '#0a0e17');
-      bgGrad.addColorStop(0.5, '#0f172a');
-      bgGrad.addColorStop(1, '#090d16');
+      bgGrad.addColorStop(0, exp.bg0);
+      bgGrad.addColorStop(1, exp.bg1);
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       // Subtle background grid pattern
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.025)';
+      ctx.strokeStyle = exp.grid;
       ctx.lineWidth = 1;
       for (let x = 0; x < canvas.width; x += 40) {
         ctx.beginPath();
@@ -2698,22 +2754,18 @@ class SurveillanceApp {
         ctx.stroke();
       }
 
-      // Glowing top accent line
-      const topGrad = ctx.createLinearGradient(0, 0, canvas.width, 0);
-      topGrad.addColorStop(0, '#00f2fe');
-      topGrad.addColorStop(0.5, '#4facfe');
-      topGrad.addColorStop(1, '#00f2fe');
-      ctx.fillStyle = topGrad;
+      // Top accent bar
+      ctx.fillStyle = exp.accent;
       ctx.fillRect(0, 0, canvas.width, 4);
 
       // Header Section
       ctx.font = 'bold 12px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#00f2fe';
-      ctx.fillText('ARGUS SURVEILLANCE // FORENSIC INTELLIGENCE ENGINE', 60, 48);
+      ctx.fillStyle = exp.accent;
+      ctx.fillText('ARGUS SURVEILLANCE // FORENSIC TRANSIT REPORT', 60, 48);
 
       // Main Title
       ctx.font = 'bold 26px "Inter", sans-serif';
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = exp.title;
       ctx.fillText('TARGET CROSS-CAMERA TRANSIT TRAIL', 60, 84);
 
       // Report Metadata Box
@@ -2723,39 +2775,39 @@ class SurveillanceApp {
       const metaBoxWidth = canvas.width - 120;
       const metaBoxHeight = 44;
 
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+      ctx.fillStyle = exp.cardBg;
+      ctx.strokeStyle = exp.cardBorder;
       ctx.lineWidth = 1;
-      this._drawRoundRect(ctx, 60, metaBoxY, metaBoxWidth, metaBoxHeight, 6);
+      this._drawRoundRect(ctx, 60, metaBoxY, metaBoxWidth, metaBoxHeight, 10);
       ctx.fill();
       ctx.stroke();
 
       // Meta chips text
       ctx.font = '12px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#94a3b8';
-      ctx.fillText(`TARGET: `, 80, metaBoxY + 27);
-      ctx.fillStyle = '#38bdf8';
+      ctx.fillStyle = exp.muted;
+      ctx.fillText('TARGET: ', 80, metaBoxY + 27);
+      ctx.fillStyle = exp.accent;
       ctx.font = 'bold 12px "JetBrains Mono", monospace';
       ctx.fillText(`${targetId}`, 140, metaBoxY + 27);
 
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = exp.muted;
       ctx.font = '12px "JetBrains Mono", monospace';
-      ctx.fillText(`STATE: `, 240, metaBoxY + 27);
-      ctx.fillStyle = '#10b981';
+      ctx.fillText('STATE: ', 240, metaBoxY + 27);
+      ctx.fillStyle = exp.success;
       ctx.font = 'bold 12px "JetBrains Mono", monospace';
       ctx.fillText(`${targetState}`, 290, metaBoxY + 27);
 
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = exp.muted;
       ctx.font = '12px "JetBrains Mono", monospace';
-      ctx.fillText(`TRANSITS: `, 420, metaBoxY + 27);
-      ctx.fillStyle = '#fbbf24';
+      ctx.fillText('TRANSITS: ', 420, metaBoxY + 27);
+      ctx.fillStyle = exp.warning;
       ctx.font = 'bold 12px "JetBrains Mono", monospace';
       ctx.fillText(`${trail.length} Cameras`, 495, metaBoxY + 27);
 
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = exp.muted;
       ctx.font = '12px "JetBrains Mono", monospace';
-      ctx.fillText(`EXPORTED: `, 650, metaBoxY + 27);
-      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText('EXPORTED: ', 650, metaBoxY + 27);
+      ctx.fillStyle = exp.text;
       ctx.font = '12px "JetBrains Mono", monospace';
       ctx.fillText(`${dateStr}`, 735, metaBoxY + 27);
 
@@ -2769,62 +2821,57 @@ class SurveillanceApp {
         const eventType = item.event || (i === 0 ? 'TARGET_SELECTED' : 'HANDOFF');
         const isLive = (camId === activeCam && i === trail.length - 1);
 
-        // Color coding by event
-        let borderColor = 'rgba(0, 242, 254, 0.5)';
-        let badgeBg = 'rgba(0, 242, 254, 0.15)';
-        let badgeText = '#00f2fe';
+        let borderColor = exp.accentLine;
+        let badgeBg = exp.accentSoft;
+        let badgeText = exp.accent;
         let badgeLabel = 'HANDOFF MATCH';
 
         if (eventType.includes('SELECTED') || eventType === 'enter') {
-          borderColor = 'rgba(16, 185, 129, 0.6)';
-          badgeBg = 'rgba(16, 185, 129, 0.15)';
-          badgeText = '#10b981';
+          borderColor = exp.successLine;
+          badgeBg = exp.successSoft;
+          badgeText = exp.success;
           badgeLabel = 'ORIGIN / SEED';
         } else if (eventType.includes('CORRECT')) {
-          borderColor = 'rgba(245, 158, 11, 0.6)';
-          badgeBg = 'rgba(245, 158, 11, 0.15)';
-          badgeText = '#f59e0b';
+          borderColor = exp.warningLine;
+          badgeBg = exp.warningSoft;
+          badgeText = exp.warning;
           badgeLabel = 'HUMAN CORRECTED';
         }
 
         if (isLive) {
-          borderColor = '#00f2fe';
-          badgeLabel += ' • LIVE POSITION';
+          borderColor = exp.accent;
+          badgeLabel += ' · LIVE POSITION';
         }
 
-        // Card background
-        ctx.fillStyle = isLive ? 'rgba(0, 242, 254, 0.08)' : 'rgba(15, 23, 42, 0.85)';
+        ctx.fillStyle = exp.cardBg;
         ctx.strokeStyle = borderColor;
         ctx.lineWidth = isLive ? 2.5 : 1.5;
-        this._drawRoundRect(ctx, startX, currentY, nodeWidth, nodeHeight, 8);
+        this._drawRoundRect(ctx, startX, currentY, nodeWidth, nodeHeight, 12);
         ctx.fill();
         ctx.stroke();
 
-        // Step number indicator circle
         const circleX = startX + 38;
         const circleY = currentY + nodeHeight / 2;
         ctx.beginPath();
         ctx.arc(circleX, circleY, 18, 0, Math.PI * 2);
-        ctx.fillStyle = isLive ? '#00f2fe' : 'rgba(255, 255, 255, 0.08)';
+        ctx.fillStyle = isLive ? exp.accent : exp.bg1;
         ctx.fill();
         ctx.strokeStyle = borderColor;
         ctx.lineWidth = 1.5;
         ctx.stroke();
 
         ctx.font = 'bold 13px "JetBrains Mono", monospace';
-        ctx.fillStyle = isLive ? '#000000' : '#e2e8f0';
+        ctx.fillStyle = isLive ? exp.liveNumText : exp.text;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(`${i + 1}`, circleX, circleY);
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
 
-        // Camera name & details
         ctx.font = 'bold 17px "Inter", sans-serif';
-        ctx.fillStyle = '#ffffff';
+        ctx.fillStyle = exp.title;
         ctx.fillText(`CAMERA: ${camId}`, startX + 75, currentY + 35);
 
-        // Event badge pill
         ctx.font = 'bold 10px "JetBrains Mono", monospace';
         const badgeWidth = ctx.measureText(badgeLabel).width + 16;
         const badgeX = startX + nodeWidth - badgeWidth - 20;
@@ -2833,14 +2880,13 @@ class SurveillanceApp {
         ctx.fillStyle = badgeBg;
         ctx.strokeStyle = borderColor;
         ctx.lineWidth = 1;
-        this._drawRoundRect(ctx, badgeX, badgeY, badgeWidth, 22, 4);
+        this._drawRoundRect(ctx, badgeX, badgeY, badgeWidth, 22, 11);
         ctx.fill();
         ctx.stroke();
 
         ctx.fillStyle = badgeText;
         ctx.fillText(badgeLabel, badgeX + 8, badgeY + 15);
 
-        // Timestamp & details line
         let timeFormatted = 'Live active';
         if (item.timestamp) {
           const d = new Date(item.timestamp * 1000);
@@ -2849,25 +2895,22 @@ class SurveillanceApp {
         const trackStr = item.track_id != null ? `Tracker ID: #${item.track_id}` : `Target: ${targetId}`;
 
         ctx.font = '11.5px "JetBrains Mono", monospace';
-        ctx.fillStyle = '#94a3b8';
-        ctx.fillText(`🕒 Timestamp: ${timeFormatted}   |   🎯 ${trackStr}`, startX + 75, currentY + 63);
+        ctx.fillStyle = exp.muted;
+        ctx.fillText(`Timestamp: ${timeFormatted}   |   ${trackStr}`, startX + 75, currentY + 63);
 
-        // Connecting arrow to next node
         if (i < trail.length - 1) {
           const arrowStartY = currentY + nodeHeight;
           const arrowEndY = arrowStartY + arrowHeight;
           const arrowX = startX + nodeWidth / 2;
 
-          // Arrow line
-          ctx.strokeStyle = 'rgba(0, 242, 254, 0.7)';
+          ctx.strokeStyle = exp.accentLine;
           ctx.lineWidth = 2;
           ctx.beginPath();
           ctx.moveTo(arrowX, arrowStartY);
           ctx.lineTo(arrowX, arrowEndY);
           ctx.stroke();
 
-          // Arrowhead
-          ctx.fillStyle = '#00f2fe';
+          ctx.fillStyle = exp.accent;
           ctx.beginPath();
           ctx.moveTo(arrowX - 6, arrowEndY - 8);
           ctx.lineTo(arrowX + 6, arrowEndY - 8);
@@ -2875,7 +2918,6 @@ class SurveillanceApp {
           ctx.closePath();
           ctx.fill();
 
-          // Duration pill on arrow
           const nextItem = trail[i + 1];
           let transitInfo = 'Transit Handoff';
           if (item.timestamp && nextItem.timestamp) {
@@ -2888,14 +2930,14 @@ class SurveillanceApp {
           const pillX = arrowX - pillW / 2;
           const pillY = arrowStartY + (arrowHeight / 2) - 10;
 
-          ctx.fillStyle = '#0f172a';
-          ctx.strokeStyle = 'rgba(0, 242, 254, 0.4)';
+          ctx.fillStyle = exp.pillBg;
+          ctx.strokeStyle = exp.accentLine;
           ctx.lineWidth = 1;
           this._drawRoundRect(ctx, pillX, pillY, pillW, 20, 10);
           ctx.fill();
           ctx.stroke();
 
-          ctx.fillStyle = '#38bdf8';
+          ctx.fillStyle = exp.accent;
           ctx.fillText(transitInfo, pillX + 8, pillY + 14);
 
           currentY = arrowEndY;
@@ -2906,7 +2948,7 @@ class SurveillanceApp {
 
       // Footer Section
       const footerY = currentY + 35;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+      ctx.strokeStyle = exp.cardBorder;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(60, footerY);
@@ -2914,7 +2956,7 @@ class SurveillanceApp {
       ctx.stroke();
 
       ctx.font = '11px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#64748b';
+      ctx.fillStyle = exp.muted;
       ctx.fillText('ARGUS MULTI-CAMERA SURVEILLANCE • FORENSIC CHAIN OF CUSTODY VERIFIED', 60, footerY + 25);
 
       const reportId = `REP-${Date.now().toString(36).toUpperCase()}`;

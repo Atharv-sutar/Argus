@@ -445,8 +445,8 @@ class CameraManager {
     headerAction.className = 'discovered-actions-bar';
     headerAction.style.cssText = 'padding: 0 0 10px 0; display: flex; flex-direction: column; gap: 6px;';
     headerAction.innerHTML = `
-      <button class="btn-apply-all-cams" style="width: 100%; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px; background: linear-gradient(135deg, #00f2fe 0%, #4facfe 100%); color: #020617; border: none; padding: 8px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; transition: opacity 0.2s;">
-        <span>⚡</span> Apply Discovered (${this.discoveredCameras.length}) to Live Matrix
+      <button class="btn btn-primary btn-sm btn-block btn-apply-all-cams">
+        Apply Discovered (${this.discoveredCameras.length}) to Live Matrix
       </button>
     `;
     headerAction.querySelector('.btn-apply-all-cams').addEventListener('click', async (e) => {
