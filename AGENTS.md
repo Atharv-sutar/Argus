@@ -30,6 +30,7 @@ Always execute tools and tests through the project virtual environment:
   - `code-quality.md`: Typing, dataclass contracts, and resource management.
   - `gpu-performance.md`: Hardware-adaptive GPU profiling, VRAM scaling, and inference constraints.
   - `frontend-architecture.md`: Vanilla JS, unique DOM IDs, and telemetry standards.
+  - `github-automation.md`: `gh` CLI path, issue create/edit/close commands, and MCP tool routing.
 - **Skills (`.agents/skills/`)**:
   - `karpathy-guidelines`: Caution-biased engineering principles (unmodified).
   - `pipeline-runner`: Runbook for launching live, directory, and synthetic modes.
