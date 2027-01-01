@@ -144,6 +144,10 @@ class ReIDEvaluationHarness:
         was_previously_lost: bool = True
         frame_idx = 0
         target_seeded = False
+        hota_alphas = [round(0.05 * i, 2) for i in range(1, 20)]
+        alpha_tp = [0] * len(hota_alphas)
+        alpha_fp = [0] * len(hota_alphas)
+        alpha_fn = [0] * len(hota_alphas)
 
         while True:
             if max_frames is not None and frame_idx >= max_frames:
@@ -173,15 +177,22 @@ class ReIDEvaluationHarness:
                         target_seeded = True
                         logger.info(f"Target '{self.target_person_id}' successfully seeded on '{seed_camera_id}' at frame {frame_idx}.")
 
-            # 3. Evaluate frame state against Ground Truth
+            if frame_idx < seed_frame_id:
+                frame_idx += 1
+                if progress_callback:
+                    progress_callback(frame_idx, max_frames or 0)
+                continue
+
+            # 3. Evaluate frame state against network-wide Ground Truth
             active_cam = self._pipeline.active_camera_id or seed_camera_id
             target = self._pipeline.target_manager.target
             target_state = target.state
 
-            # Ground truth persons in active camera
+            # Ground truth persons in active camera + global network presence of target
             gt_persons = self.dataset.get_for_frame(active_cam, frame_idx)
             gt_target = self.dataset.get_target_for_frame(active_cam, frame_idx)
-            target_present = gt_target is not None
+            gt_target_network = self.dataset.get_target_in_any_camera(frame_idx)
+            target_present = len(gt_target_network) > 0
 
             metrics.total_frames += 1
             if target_present:
@@ -191,7 +202,7 @@ class ReIDEvaluationHarness:
             st_name = target_state.name
             metrics.state_frames[st_name] = metrics.state_frames.get(st_name, 0) + 1
 
-            # Match system's target box against ground truth persons
+            # Match system's target box against ground truth persons on active_cam
             system_has_target = target_state in (TargetState.TRACKING, TargetState.CONFIRMED, TargetState.LOCKED)
             sys_box = target.last_known_box if system_has_target else None
 
@@ -206,6 +217,16 @@ class ReIDEvaluationHarness:
                         matched_person = p_obs.person_id
 
             iou_with_target = compute_iou(sys_box, gt_target.box) if (sys_box and gt_target) else 0.0
+
+            # Accumulate HOTA across standard alpha in {0.05..0.95}
+            for ai, alpha in enumerate(hota_alphas):
+                if system_has_target:
+                    if matched_person == self.target_person_id and best_iou >= alpha:
+                        alpha_tp[ai] += 1
+                    else:
+                        alpha_fp[ai] += 1
+                elif target_present:
+                    alpha_fn[ai] += 1
 
             # Classification
             is_tp = False
@@ -292,6 +313,16 @@ class ReIDEvaluationHarness:
             frame_idx += 1
             if progress_callback:
                 progress_callback(frame_idx, max_frames or 0)
+
+        # Finalize multi-threshold HOTA (mean sqrt(DetA * AssA) over alpha in 0.05..0.95)
+        hota_per_alpha = []
+        for ai in range(len(hota_alphas)):
+            denom = alpha_tp[ai] + alpha_fp[ai] + alpha_fn[ai]
+            if denom > 0:
+                deta = alpha_tp[ai] / float(denom)
+                assa = alpha_tp[ai] / float(denom)
+                hota_per_alpha.append((deta * assa) ** 0.5)
+        metrics.hota_score = float(sum(hota_per_alpha) / len(hota_per_alpha)) if hota_per_alpha else 0.0
 
         # Teardown
         if self._pipeline:

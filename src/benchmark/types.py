@@ -80,6 +80,16 @@ class GroundTruthDataset:
                 return obs
         return None
 
+    def get_target_in_any_camera(self, frame_id: int) -> List[GroundTruthObservation]:
+        """Returns all cameras' ground-truth observations of the target at frame_id."""
+        hits: List[GroundTruthObservation] = []
+        for (cam_id, f_id), obs_list in self._index.items():
+            if f_id == frame_id:
+                for obs in obs_list:
+                    if obs.person_id == self.target_person_id:
+                        hits.append(obs)
+        return hits
+
     def save_to_file(self, file_path: Union[str, Path]) -> None:
         data = {
             "name": self.name,
@@ -139,6 +149,19 @@ class EvaluationMetrics:
     state_frames: Dict[str, int] = field(default_factory=dict)
     target_similarities: List[float] = field(default_factory=list)
     bystander_similarities: List[float] = field(default_factory=list)
+    hota_score: float = 0.0
+
+    @property
+    def idf1(self) -> float:
+        """Target-level Identification F1 = 2*TP / (2*TP + FP + FN)."""
+        denom = 2 * self.true_positives + self.false_positives + self.false_negatives
+        return (2.0 * self.true_positives / denom) if denom > 0 else 0.0
+
+    @property
+    def hot_jaccard(self) -> float:
+        """Single-threshold Jaccard / HOTA at evaluation IoU = TP / (TP + FP + FN)."""
+        denom = self.true_positives + self.false_positives + self.false_negatives
+        return (self.true_positives / denom) if denom > 0 else 0.0
 
     @property
     def precision(self) -> float:
@@ -223,6 +246,8 @@ class EvaluationMetrics:
             "precision": round(self.precision, 4),
             "recall": round(self.recall, 4),
             "f1_score": round(self.f1_score, 4),
+            "idf1": round(self.idf1, 4),
+            "hota": round(self.hota_score if self.hota_score > 0.0 else self.hot_jaccard, 4),
             "false_positive_rate": round(self.false_positive_rate, 4),
             "id_switches": self.id_switches,
             "recovery_events": self.recovery_events,

@@ -181,3 +181,56 @@ def test_harness_execution_with_mock_pipeline():
     assert metrics.true_positives > 0
     assert metrics.false_positives == 0
     assert metrics.precision == 1.0
+
+
+def test_harness_network_wide_fn_on_missed_handoff():
+    """Target visible on cam_B while active cam_A stays LOST must count as FN, not TN."""
+    graph = CameraGraph()
+    graph.add_node(CameraNodeConfig(camera_id="cam_A", name="Entry", source="synthetic", source_type=SourceType.SYNTHETIC))
+    graph.add_node(CameraNodeConfig(camera_id="cam_B", name="Exit", source="synthetic", source_type=SourceType.SYNTHETIC))
+
+    dataset = GroundTruthDataset(name="handoff_fn_test", target_person_id="target_person")
+    for f in range(5):
+        dataset.add_observation(GroundTruthObservation(
+            camera_id="cam_A", frame_id=f, person_id="target_person", box=BoundingBox(40.0, 40.0, 90.0, 140.0)
+        ))
+    # Frames 5..9: target moves to cam_B ONLY (cam_A sees nobody)
+    for f in range(5, 10):
+        dataset.add_observation(GroundTruthObservation(
+            camera_id="cam_B", frame_id=f, person_id="target_person", box=BoundingBox(100.0, 50.0, 150.0, 150.0)
+        ))
+
+    class SplitMockDetector(BaseDetector):
+        def detect(self, frame, frame_id=0, timestamp_ms=0.0):
+            # Emits detections on first 5 frames only (cam_B unconnected in this mock -> lost!)
+            if frame_id < 5:
+                return DetectionResult(
+                    detections=[Detection(box=BoundingBox(40.0, 40.0, 90.0, 140.0, confidence=0.95), class_id=0, confidence=0.95)],
+                    frame_id=frame_id, timestamp_ms=timestamp_ms,
+                )
+            return DetectionResult(detections=[], frame_id=frame_id, timestamp_ms=timestamp_ms)
+
+    cfg = AppConfig()
+    cfg.reid.extract_interval_frames = 1
+    cfg.tracking.track_buffer = 1
+    cfg.target.lost_frames_threshold = 1
+    t_vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    b_vec = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    harness = ReIDEvaluationHarness(
+        graph=graph,
+        config=cfg,
+        camera_sources={"cam_A": "synthetic", "cam_B": "synthetic"},
+        dataset=dataset,
+        target_person_id="target_person",
+        reid_extractor=HarnessMockReID(t_vec, b_vec),
+        shared_detector=SplitMockDetector(),
+        tracker_factory=lambda: ByteTracker(track_thresh=0.4, match_thresh=0.5, track_buffer=1),
+    )
+    harness._create_camera_factory = lambda: (lambda node_cfg: SyntheticCamera(width=320, height=240, fps=30))
+    metrics = harness.run(seed_camera_id="cam_A", seed_frame_id=0, max_frames=10)
+    assert metrics.target_present_frames == 10
+    assert metrics.false_negatives > 0
+    assert metrics.true_negatives == 0
+    assert 0.0 <= metrics.idf1 <= 1.0
+    assert 0.0 <= metrics.hota_score <= 1.0
+

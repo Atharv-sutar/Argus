@@ -139,7 +139,8 @@ class OSBlock(nn.Module):
         x2c = self.conv2c(x1)
         x2d = self.conv2d(x1)
 
-        x2 = self.gate(x2a + x2b + x2c + x2d)
+        # Per-stream omni-scale channel aggregation gates (summed AFTER gating)
+        x2 = self.gate(x2a) + self.gate(x2b) + self.gate(x2c) + self.gate(x2d)
         x3 = self.conv3(x2)
 
         if self.downsample is not None:
@@ -184,6 +185,7 @@ class OSNet(nn.Module):
         return nn.Sequential(
             nn.Linear(in_dim, out_dim),
             nn.BatchNorm1d(out_dim),
+            nn.ReLU(inplace=True),
         )
 
     def _make_stage(
